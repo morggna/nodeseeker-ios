@@ -512,6 +512,18 @@ enum StatsTimeframe: Int, CaseIterable, Identifiable {
 
 // MARK: - Config, Scheduler & Push Models
 
+struct BarkConfigPatch: Equatable, Sendable {
+    var newBarkUrl: String = ""
+    var newBarkKey: String = ""
+    var clearBarkCredentials: Bool = false
+
+    var hasCredentialMutation: Bool {
+        clearBarkCredentials
+            || !newBarkUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !newBarkKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
 struct NodeSeekerConfig: Equatable, Sendable {
     var rssUrl: String
     var rssIntervalSeconds: Int
@@ -519,8 +531,17 @@ struct NodeSeekerConfig: Equatable, Sendable {
     var onlyTitle: Bool
     var stopPush: Bool
     var barkEnabled: Bool
-    var barkUrl: String
+    /// Read-only masked Bark URL returned by GET /api/config (never echo back in PUT/test).
+    var maskedBarkUrl: String?
+    /// Read-only masked Bark Key returned by GET /api/config (never echo back in PUT/test).
+    var maskedBarkKey: String?
+    var barkConfigured: Bool
+    var barkGroup: String
+    var barkSound: String
     var serverSupportsBark: Bool
+    var webhookEnabled: Bool
+    var webhookConfigured: Bool
+    var maskedWebhookUrl: String?
     var telegramMode: String
     var hasBotToken: Bool
     var hasChatId: Bool
@@ -534,8 +555,15 @@ struct NodeSeekerConfig: Equatable, Sendable {
         onlyTitle: false,
         stopPush: false,
         barkEnabled: false,
-        barkUrl: "",
+        maskedBarkUrl: nil,
+        maskedBarkKey: nil,
+        barkConfigured: false,
+        barkGroup: "NodeSeeker",
+        barkSound: "",
         serverSupportsBark: false,
+        webhookEnabled: false,
+        webhookConfigured: false,
+        maskedWebhookUrl: nil,
         telegramMode: "auto",
         hasBotToken: false,
         hasChatId: false,
@@ -546,10 +574,21 @@ struct NodeSeekerConfig: Equatable, Sendable {
     static func from(dict: [String: Any]) -> NodeSeekerConfig {
         let botToken = JSONFlex.nonEmptyString(dict, "bot_token", "botToken")
         let chatId = JSONFlex.nonEmptyString(dict, "chat_id", "chatId")
+        let maskedBarkUrl = JSONFlex.nonEmptyString(dict, "bark_url", "barkUrl")
+        let maskedBarkKey = JSONFlex.nonEmptyString(dict, "bark_key", "barkKey")
         let supportsBark = dict.keys.contains("bark_enabled")
             || dict.keys.contains("barkEnabled")
+            || dict.keys.contains("bark_configured")
+            || dict.keys.contains("barkConfigured")
             || dict.keys.contains("bark_url")
             || dict.keys.contains("barkUrl")
+            || dict.keys.contains("bark_key")
+            || dict.keys.contains("barkKey")
+        let barkConfigured = JSONFlex.bool(dict, "bark_configured", "barkConfigured")
+            ?? (maskedBarkUrl != nil || maskedBarkKey != nil)
+        let maskedWebhookUrl = JSONFlex.nonEmptyString(dict, "webhook_url", "webhookUrl")
+        let webhookConfigured = JSONFlex.bool(dict, "webhook_configured", "webhookConfigured")
+            ?? (maskedWebhookUrl != nil)
         return NodeSeekerConfig(
             rssUrl: JSONFlex.nonEmptyString(dict, "rss_url", "rssUrl") ?? "https://rss.nodeseek.com/",
             rssIntervalSeconds: JSONFlex.int(dict, "rss_interval_seconds", "rssIntervalSeconds") ?? 60,
@@ -557,10 +596,18 @@ struct NodeSeekerConfig: Equatable, Sendable {
             onlyTitle: JSONFlex.bool(dict, "only_title", "onlyTitle") ?? false,
             stopPush: JSONFlex.bool(dict, "stop_push", "stopPush") ?? false,
             barkEnabled: JSONFlex.bool(dict, "bark_enabled", "barkEnabled") ?? false,
-            barkUrl: JSONFlex.string(dict, "bark_url", "barkUrl") ?? "",
+            maskedBarkUrl: maskedBarkUrl,
+            maskedBarkKey: maskedBarkKey,
+            barkConfigured: barkConfigured,
+            barkGroup: JSONFlex.nonEmptyString(dict, "bark_group", "barkGroup") ?? "NodeSeeker",
+            barkSound: JSONFlex.string(dict, "bark_sound", "barkSound") ?? "",
             serverSupportsBark: supportsBark,
+            webhookEnabled: JSONFlex.bool(dict, "webhook_enabled", "webhookEnabled") ?? false,
+            webhookConfigured: webhookConfigured,
+            maskedWebhookUrl: maskedWebhookUrl,
             telegramMode: JSONFlex.nonEmptyString(dict, "telegram_mode", "telegramMode") ?? "webhook/polling",
-            hasBotToken: JSONFlex.bool(dict, "has_bot_token", "hasBotToken") ?? (botToken != nil),
+            hasBotToken: JSONFlex.bool(dict, "bot_token_configured", "botTokenConfigured", "has_bot_token", "hasBotToken")
+                ?? (botToken != nil),
             hasChatId: JSONFlex.bool(dict, "has_chat_id", "hasChatId") ?? (chatId != nil),
             boundUserName: JSONFlex.nonEmptyString(dict, "bound_user_name", "boundUserName"),
             boundUserUsername: JSONFlex.nonEmptyString(dict, "bound_user_username", "boundUserUsername")

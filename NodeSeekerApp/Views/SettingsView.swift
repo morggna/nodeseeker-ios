@@ -5,12 +5,15 @@ struct SettingsView: View {
 
     @State private var draftConfig: NodeSeekerConfig = .empty
     @State private var hasDraftSynced = false
+    @State private var newBarkUrlInput = ""
+    @State private var newBarkKeyInput = ""
     @State private var localBarkInput = ""
     @State private var isSavingConfig = false
     @State private var isTestingBark = false
     @State private var isTriggeringRSS = false
     @State private var showChangePasswordSheet = false
     @State private var showLogoutConfirm = false
+    @State private var showClearBarkConfirm = false
 
     private let intervalOptions = [15, 30, 60, 120, 300, 600]
 
@@ -43,6 +46,14 @@ struct SettingsView: View {
                 Button("取消", role: .cancel) {}
             } message: {
                 Text("将清除钥匙串中的会话令牌，服务器地址将保留。")
+            }
+            .confirmationDialog("清除服务端已保存的 Bark 凭证？", isPresented: $showClearBarkConfirm, titleVisibility: .visible) {
+                Button("确认清除并关闭 Bark", role: .destructive) {
+                    Task { await clearServerBarkCredentials() }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将清空服务端保存的 Bark URL 与 Bark Key，并关闭服务端 Bark 推送。")
             }
         }
     }
@@ -156,9 +167,12 @@ struct SettingsView: View {
                         Text(sec >= 60 ? "\(sec / 60) 分钟" : "\(sec) 秒").tag(sec)
                     }
                 }
+                .disabled(isSavingConfig)
 
                 Toggle("仅匹配标题（忽略正文摘要）", isOn: $draftConfig.onlyTitle)
+                    .disabled(isSavingConfig)
                 Toggle("暂停服务端推送", isOn: $draftConfig.stopPush)
+                    .disabled(isSavingConfig)
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text("RSS 源地址")
@@ -171,15 +185,10 @@ struct SettingsView: View {
                         .font(.footnote.monospaced())
                 }
                 .padding(.vertical, 2)
+                .disabled(isSavingConfig)
 
                 Button {
-                    Task {
-                        isSavingConfig = true
-                        defer { isSavingConfig = false }
-                        if await store.saveServerConfig(draftConfig) {
-                            draftConfig = store.serverConfig
-                        }
-                    }
+                    Task { await saveServerConfigChanges() }
                 } label: {
                     HStack {
                         Spacer()
@@ -197,29 +206,98 @@ struct SettingsView: View {
         } header: {
             Text("RSS 与推送策略")
         } footer: {
-            Text("仅在成功拉取服务端配置后才允许修改并按变更字段增量保存，防止覆盖服务端已有配置。")
+            Text("仅在成功拉取服务端配置后按变更字段增量保存；脱敏凭证字段留空时不会覆盖服务端原值。")
         }
     }
 
     private var barkSection: some View {
-        let serverHasBark = store.hasLoadedServerConfig && store.serverConfig.serverSupportsBark
-        let activeBarkURL = serverHasBark ? draftConfig.barkUrl : localBarkInput
+        let serverHasBark = store.hasLoadedServerConfig && hasDraftSynced && store.serverConfig.serverSupportsBark
+        let hasNewServerInput = !newBarkUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !newBarkKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let canTestBark = serverHasBark
+            ? (store.serverConfig.barkConfigured || hasNewServerInput)
+            : !localBarkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         return Section {
             if serverHasBark {
+                LabeledContent("凭证状态") {
+                    statusBadge(
+                        active: store.serverConfig.barkConfigured,
+                        activeText: "已配置（已脱敏）",
+                        inactiveText: "未配置"
+                    )
+                }
+
+                if let maskedUrl = store.serverConfig.maskedBarkUrl {
+                    LabeledContent("当前 Bark URL") {
+                        Text(maskedUrl)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                if let maskedKey = store.serverConfig.maskedBarkKey {
+                    LabeledContent("当前 Bark Key") {
+                        Text(maskedKey)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 Toggle("启用服务端 Bark 推送", isOn: $draftConfig.barkEnabled)
+                    .disabled(isSavingConfig)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("服务端 Bark 推送地址 (HTTPS)")
+                    Text(store.serverConfig.barkConfigured ? "更新 Bark URL（留空保持不变）" : "Bark 推送地址 (HTTPS)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    TextField("https://api.day.app/YOUR_KEY", text: $draftConfig.barkUrl)
+                    TextField("https://api.day.app/YOUR_KEY", text: $newBarkUrlInput)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                         .font(.footnote.monospaced())
                 }
                 .padding(.vertical, 2)
+                .disabled(isSavingConfig)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(store.serverConfig.maskedBarkKey != nil ? "更新 Bark Key（留空保持不变）" : "Bark Key（可选，配合自建/根域名使用）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    SecureField("设备 Key（可选）", text: $newBarkKeyInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.footnote.monospaced())
+                }
+                .padding(.vertical, 2)
+                .disabled(isSavingConfig)
+
+                LabeledContent("推送分组") {
+                    TextField("NodeSeeker", text: $draftConfig.barkGroup)
+                        .multilineTextAlignment(.trailing)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                .disabled(isSavingConfig)
+
+                LabeledContent("推送铃声") {
+                    TextField("默认", text: $draftConfig.barkSound)
+                        .multilineTextAlignment(.trailing)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                .disabled(isSavingConfig)
+
+                if store.serverConfig.barkConfigured {
+                    Button(role: .destructive) {
+                        showClearBarkConfirm = true
+                    } label: {
+                        Label("清除服务端已保存的 Bark 凭证", systemImage: "xmark.shield")
+                    }
+                    .disabled(isSavingConfig)
+                }
             } else {
                 LabeledContent("服务端 Bark 支持") {
                     Text(store.hasLoadedServerConfig ? "当前后端未启用" : "待检测")
@@ -247,7 +325,22 @@ struct SettingsView: View {
                 Task {
                     isTestingBark = true
                     defer { isTestingBark = false }
-                    await store.testBark(url: activeBarkURL, serverAssisted: serverHasBark)
+                    if serverHasBark {
+                        let urlOverride = newBarkUrlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let keyOverride = newBarkKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        await store.testBark(
+                            urlOverride: urlOverride.isEmpty ? nil : urlOverride,
+                            keyOverride: keyOverride.isEmpty ? nil : keyOverride,
+                            group: draftConfig.barkGroup,
+                            sound: draftConfig.barkSound,
+                            serverAssisted: true
+                        )
+                    } else {
+                        await store.testBark(
+                            urlOverride: localBarkInput,
+                            serverAssisted: false
+                        )
+                    }
                 }
             } label: {
                 HStack {
@@ -258,12 +351,12 @@ struct SettingsView: View {
                     }
                 }
             }
-            .disabled(isTestingBark || activeBarkURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(isTestingBark || !canTestBark)
         } header: {
             Text("Bark 推送")
         } footer: {
             if serverHasBark {
-                Text("当前服务端已支持 Bark 推送；修改后请点击上方“保存服务端配置”，并可一键测试推送。")
+                Text("服务端仅返回脱敏后的 Bark 信息。测试推送在输入框留空时直接使用服务端已保存凭证；填写新地址或新 Key 后请点击上方“保存服务端配置”。")
             } else {
                 Text("当前后端暂未提供服务端 Bark 配置字段；测试按钮将由本机直接向该 HTTPS Bark 地址发送一条连通性测试通知，不携带 NodeSeeker 会话令牌。")
             }
@@ -271,7 +364,7 @@ struct SettingsView: View {
     }
 
     private var telegramStatusSection: some View {
-        Section("Telegram 推送状态") {
+        Section("Telegram 与 Webhook 状态") {
             let tg = store.telegramStatus
             LabeledContent("Bot 配置") {
                 statusBadge(
@@ -291,6 +384,16 @@ struct SettingsView: View {
                 LabeledContent("Bot", value: "@\(botName)")
             }
             LabeledContent("推送模式", value: store.serverConfig.telegramMode)
+
+            if store.serverConfig.webhookConfigured || store.serverConfig.webhookEnabled {
+                LabeledContent("Webhook") {
+                    statusBadge(
+                        active: store.serverConfig.webhookEnabled && store.serverConfig.webhookConfigured,
+                        activeText: "已启用",
+                        inactiveText: store.serverConfig.webhookConfigured ? "已配置（未启用）" : "未配置"
+                    )
+                }
+            }
         }
     }
 
@@ -334,8 +437,18 @@ struct SettingsView: View {
 
     // MARK: - Helpers
 
+    private var currentBarkPatch: BarkConfigPatch {
+        BarkConfigPatch(
+            newBarkUrl: newBarkUrlInput,
+            newBarkKey: newBarkKeyInput,
+            clearBarkCredentials: false
+        )
+    }
+
     private var hasUnsavedServerChanges: Bool {
-        store.hasLoadedServerConfig && hasDraftSynced && draftConfig != store.serverConfig
+        store.hasLoadedServerConfig
+            && hasDraftSynced
+            && (draftConfig != store.serverConfig || currentBarkPatch.hasCredentialMutation)
     }
 
     private var intervalChoices: [Int] {
@@ -354,6 +467,38 @@ struct SettingsView: View {
             Text(active ? activeText : inactiveText)
                 .font(.subheadline)
                 .foregroundStyle(active ? .primary : .secondary)
+        }
+    }
+
+    private func saveServerConfigChanges() async {
+        isSavingConfig = true
+        defer { isSavingConfig = false }
+        let submittedDraft = draftConfig
+        let submittedPatch = currentBarkPatch
+        if await store.saveServerConfig(submittedDraft, barkPatch: submittedPatch) {
+            if draftConfig == submittedDraft {
+                draftConfig = store.serverConfig
+            }
+            if newBarkUrlInput == submittedPatch.newBarkUrl {
+                newBarkUrlInput = ""
+            }
+            if newBarkKeyInput == submittedPatch.newBarkKey {
+                newBarkKeyInput = ""
+            }
+        }
+    }
+
+    private func clearServerBarkCredentials() async {
+        isSavingConfig = true
+        defer { isSavingConfig = false }
+        let clearPatch = BarkConfigPatch(clearBarkCredentials: true)
+        if await store.saveServerConfig(store.serverConfig, barkPatch: clearPatch) {
+            draftConfig.barkEnabled = store.serverConfig.barkEnabled
+            draftConfig.maskedBarkUrl = store.serverConfig.maskedBarkUrl
+            draftConfig.maskedBarkKey = store.serverConfig.maskedBarkKey
+            draftConfig.barkConfigured = store.serverConfig.barkConfigured
+            newBarkUrlInput = ""
+            newBarkKeyInput = ""
         }
     }
 

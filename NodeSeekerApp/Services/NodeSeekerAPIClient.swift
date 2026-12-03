@@ -335,9 +335,7 @@ final class NodeSeekerAPIClient {
         newPassword: String
     ) async throws -> String {
         let payload = try JSONSerialization.data(withJSONObject: [
-            "token": session.sessionId,
             "oldPassword": currentPassword,
-            "currentPassword": currentPassword,
             "newPassword": newPassword,
         ])
         let req = try makeRequest(
@@ -645,7 +643,8 @@ final class NodeSeekerAPIClient {
     func updateConfig(
         session: NodeSeekerSession,
         previous: NodeSeekerConfig,
-        updated: NodeSeekerConfig
+        updated: NodeSeekerConfig,
+        barkPatch: BarkConfigPatch = BarkConfigPatch()
     ) async throws -> NodeSeekerConfig {
         var patch: [String: Any] = [:]
 
@@ -672,19 +671,45 @@ final class NodeSeekerAPIClient {
             patch["stop_push"] = updated.stopPush ? 1 : 0
         }
 
-        let trimmedBark = updated.barkUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        let prevBark = previous.barkUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        let barkChanged = (updated.barkEnabled != previous.barkEnabled) || (trimmedBark != prevBark)
-        if barkChanged {
-            if !trimmedBark.isEmpty {
-                let normalizedBark = try Self.normalizeAndValidateBarkURL(trimmedBark)
+        let newBarkUrl = barkPatch.newBarkUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newBarkKey = barkPatch.newBarkKey.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if barkPatch.clearBarkCredentials {
+            patch["bark_url"] = NSNull()
+            patch["bark_key"] = NSNull()
+            patch["bark_enabled"] = 0
+        } else {
+            if !newBarkUrl.isEmpty {
+                guard !newBarkUrl.contains("****") else {
+                    throw NodeSeekerAPIError.invalidURL("请填写完整的未脱敏 Bark HTTPS 地址，或留空保持不变")
+                }
+                let normalizedBark = try Self.normalizeAndValidateBarkURL(newBarkUrl)
                 patch["bark_url"] = normalizedBark
-            } else if updated.barkEnabled {
-                throw NodeSeekerAPIError.invalidURL("启用 Bark 推送前请先填写 HTTPS Bark 地址")
-            } else {
-                patch["bark_url"] = ""
             }
-            patch["bark_enabled"] = updated.barkEnabled ? 1 : 0
+            if !newBarkKey.isEmpty {
+                guard !newBarkKey.contains("****") else {
+                    throw NodeSeekerAPIError.invalidURL("请填写完整的未脱敏 Bark Key，或留空保持不变")
+                }
+                patch["bark_key"] = newBarkKey
+            }
+            if updated.barkEnabled != previous.barkEnabled {
+                if updated.barkEnabled && !previous.barkConfigured && newBarkUrl.isEmpty && newBarkKey.isEmpty {
+                    throw NodeSeekerAPIError.invalidURL("启用 Bark 推送前请先填写 Bark URL 或 Bark Key")
+                }
+                patch["bark_enabled"] = updated.barkEnabled ? 1 : 0
+            }
+        }
+
+        let trimmedGroup = updated.barkGroup.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prevGroup = previous.barkGroup.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedGroup != prevGroup {
+            patch["bark_group"] = trimmedGroup.isEmpty ? "NodeSeeker" : trimmedGroup
+        }
+
+        let trimmedSound = updated.barkSound.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prevSound = previous.barkSound.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedSound != prevSound {
+            patch["bark_sound"] = trimmedSound.isEmpty ? NSNull() : trimmedSound
         }
 
         guard !patch.isEmpty else {
@@ -730,15 +755,51 @@ final class NodeSeekerAPIClient {
         return "已通过本机直连发送 Bark 测试推送"
     }
 
-    func testBarkPush(session: NodeSeekerSession, barkUrl: String, serverAssisted: Bool) async throws -> String {
-        let normalizedBark = try Self.normalizeAndValidateBarkURL(barkUrl)
-        guard serverAssisted else {
-            return try await testBarkDirectOnly(barkUrl: normalizedBark, targetOpenURL: session.serverURL)
+    func testBarkPush(
+        session: NodeSeekerSession,
+        barkUrlOverride: String? = nil,
+        barkKeyOverride: String? = nil,
+        barkGroup: String? = nil,
+        barkSound: String? = nil,
+        serverAssisted: Bool
+    ) async throws -> String {
+        let cleanUrl = barkUrlOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanKey = barkKeyOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if !cleanUrl.isEmpty {
+            guard !cleanUrl.contains("****") else {
+                throw NodeSeekerAPIError.invalidURL("检测到脱敏占位符，请留空以使用服务端已保存的 Bark 配置，或输入完整地址")
+            }
+            _ = try Self.normalizeAndValidateBarkURL(cleanUrl)
         }
-        let body = try JSONSerialization.data(withJSONObject: [
-            "bark_url": normalizedBark,
-            "barkUrl": normalizedBark,
-        ])
+        if !cleanKey.isEmpty {
+            guard !cleanKey.contains("****") else {
+                throw NodeSeekerAPIError.invalidURL("检测到脱敏占位符，请留空以使用服务端已保存的 Bark Key，或输入完整 Key")
+            }
+        }
+
+        guard serverAssisted else {
+            return try await testBarkDirectOnly(barkUrl: cleanUrl, targetOpenURL: session.serverURL)
+        }
+
+        // Only send bark_url / bark_key when explicitly overridden; otherwise omit so server uses stored secrets.
+        var payloadObj: [String: Any] = [:]
+        if !cleanUrl.isEmpty {
+            payloadObj["bark_url"] = try Self.normalizeAndValidateBarkURL(cleanUrl)
+        }
+        if !cleanKey.isEmpty {
+            payloadObj["bark_key"] = cleanKey
+        }
+        if let group = barkGroup {
+            let trimmed = group.trimmingCharacters(in: .whitespacesAndNewlines)
+            payloadObj["bark_group"] = trimmed.isEmpty ? "NodeSeeker" : trimmed
+        }
+        if let sound = barkSound {
+            let trimmed = sound.trimmingCharacters(in: .whitespacesAndNewlines)
+            payloadObj["bark_sound"] = trimmed.isEmpty ? NSNull() : trimmed
+        }
+
+        let body = try JSONSerialization.data(withJSONObject: payloadObj)
         do {
             let req = try makeRequest(
                 baseURL: session.serverURL,
@@ -752,7 +813,10 @@ final class NodeSeekerAPIClient {
             try Self.checkEnvelopeSuccess(root)
             return JSONFlex.nonEmptyString(root, "message") ?? "服务端 Bark 测试推送已发送"
         } catch let NodeSeekerAPIError.serverError(code, _) where code == 404 || code == 405 {
-            return try await testBarkDirectOnly(barkUrl: normalizedBark, targetOpenURL: session.serverURL)
+            guard !cleanUrl.isEmpty else {
+                throw NodeSeekerAPIError.notSupported("当前服务端未提供 /api/push/test-bark，请填写完整 Bark HTTPS 地址进行本机直连测试")
+            }
+            return try await testBarkDirectOnly(barkUrl: cleanUrl, targetOpenURL: session.serverURL)
         }
     }
 
@@ -765,12 +829,19 @@ final class NodeSeekerAPIClient {
         )
         let (data, _) = try await execute(req)
         let root = try Self.parseJSONObject(data)
+        try Self.checkEnvelopeSuccess(root)
         let payload = (root["data"] as? [String: Any]) ?? root
-        let running = JSONFlex.bool(payload, "isRunning", "running", "active", "enabled") ?? true
-        let interval = JSONFlex.int(payload, "intervalSeconds", "rssIntervalSeconds", "interval")
-        let lastRun = JSONFlex.nonEmptyString(payload, "lastRun", "lastRunTime", "last_run")
-        let nextRun = JSONFlex.nonEmptyString(payload, "nextRun", "nextRunTime", "next_run")
-        let summary = running ? "调度器运行中" : "调度器未运行"
+        let taskDict = (payload["rssTask"] as? [String: Any]) ?? payload
+        let running = JSONFlex.bool(taskDict, "running", "isRunning", "active", "enabled") ?? false
+        let interval = JSONFlex.int(taskDict, "intervalSeconds", "rssIntervalSeconds", "interval")
+        let lastRun = JSONFlex.nonEmptyString(taskDict, "lastRun", "lastRunTime", "last_run")
+        let nextRun = JSONFlex.nonEmptyString(taskDict, "nextRun", "nextRunTime", "next_run")
+        let summary: String
+        if running, let interval {
+            summary = "运行中 · 每 \(interval) 秒"
+        } else {
+            summary = running ? "调度器运行中" : "调度器未运行"
+        }
         return SchedulerStatus(
             isRunning: running,
             intervalSeconds: interval,

@@ -610,7 +610,7 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func saveServerConfig(_ draft: NodeSeekerConfig) async -> Bool {
+    func saveServerConfig(_ draft: NodeSeekerConfig, barkPatch: BarkConfigPatch = BarkConfigPatch()) async -> Bool {
         guard let session,
               hasLoadedServerConfig,
               let baseline = loadedServerConfigSnapshot
@@ -621,13 +621,18 @@ final class AppStore: ObservableObject {
 
         let sGen = sessionGeneration
         do {
-            let updated = try await api.updateConfig(session: session, previous: baseline, updated: draft)
+            let updated = try await api.updateConfig(
+                session: session,
+                previous: baseline,
+                updated: draft,
+                barkPatch: barkPatch
+            )
             guard sGen == sessionGeneration else { return false }
             serverConfig = updated
             loadedServerConfigSnapshot = updated
             UINotificationFeedbackGenerator().notificationOccurred(.success)
-            if !updated.serverSupportsBark && (draft.barkEnabled || !draft.barkUrl.isEmpty) {
-                showToast("已保存服务端基础配置（当前后端暂未持久化 Bark 字段）")
+            if barkPatch.clearBarkCredentials {
+                showToast("已清除服务端 Bark 凭证")
             } else {
                 showToast("服务端配置已保存")
             }
@@ -645,11 +650,24 @@ final class AppStore: ObservableObject {
         KeychainStore.saveLocalBarkURL(trimmed, serverURL: session.serverURL, username: session.username)
     }
 
-    func testBark(url: String, serverAssisted: Bool) async {
+    func testBark(
+        urlOverride: String? = nil,
+        keyOverride: String? = nil,
+        group: String? = nil,
+        sound: String? = nil,
+        serverAssisted: Bool
+    ) async {
         guard let session else { return }
         let sGen = sessionGeneration
         do {
-            let msg = try await api.testBarkPush(session: session, barkUrl: url, serverAssisted: serverAssisted)
+            let msg = try await api.testBarkPush(
+                session: session,
+                barkUrlOverride: urlOverride,
+                barkKeyOverride: keyOverride,
+                barkGroup: group,
+                barkSound: sound,
+                serverAssisted: serverAssisted
+            )
             guard sGen == sessionGeneration else { return }
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             showToast(msg)
