@@ -17,15 +17,16 @@
 
 ## Verified Build & Artifacts
 - **GitHub Repository**: `https://github.com/morggna/nodeseeker-ios` (`PUBLIC`, `main`)
-- **Verified Commit**: `aff9e75c5f52477a4344d420a14f1fe11b20cc8a`
-- **GitHub Actions Run**: `#47039905030` (`https://github.com/morggna/nodeseeker-ios/actions/runs/47039905030`) — `success` (1m02s on `macos-latest`)
-- **Artifact**: `NodeSeeker-1.0.0-aff9e75-unsigned` (`NodeSeeker-1.0.0-aff9e75-unsigned.ipa`, `1,763,346` bytes / `1.7 MB`)
-- **Local Download**: `/home/claude/MONA/nodeseeker-ios/dist/NodeSeeker-1.0.0-aff9e75-unsigned/NodeSeeker-1.0.0-aff9e75-unsigned.ipa`
-- **SHA256**: `ce8ec03721aa271f2dbec2840c40f88c407687ed02f57a97d3c1481bf31804fd`
-- **Bundle Contents Verified**: `Payload/NodeSeeker.app/NodeSeeker` (`1,059,728` bytes), `Info.plist`, `Assets.car`, `AppIcon60x60@2x.png`, `AppIcon76x76@2x~ipad.png`, `PkgInfo`
+- **Verified Commit**: `12d78b05d3f75ad29d5dcbb225b10c2443750069` (full parity with live SG-Oracle release `20261203T051023Z`)
+- **GitHub Actions Run**: `#47041722686` (`https://github.com/morggna/nodeseeker-ios/actions/runs/47041722686`) — `success` (1m20s on `macos-latest`)
+- **Artifact**: `NodeSeeker-1.0.0-12d78b0-unsigned` (`NodeSeeker-1.0.0-12d78b0-unsigned.ipa`, `1,783,855` bytes / `1.8 MB`)
+- **Local Download**: `/home/claude/MONA/nodeseeker-ios/dist/NodeSeeker-1.0.0-12d78b0-unsigned/NodeSeeker-1.0.0-12d78b0-unsigned.ipa`
+- **SHA256**: `727f38cb741332233a164e226cb9dd3d75b1fd1e6e20fe03d0d64c492a7d6c5d`
+- **Bundle Contents Verified**: `Payload/NodeSeeker.app/NodeSeeker` (`1,093,512` bytes), `Info.plist`, `Assets.car`, `AppIcon60x60@2x.png`, `AppIcon76x76@2x~ipad.png`, `PkgInfo`
 
 ## Changelog
 - **2026-12-03**:
   - Scaffolded `nodeseeker-ios` mirroring `blinko-ios` (`net.nouo.nodeseeker`, iOS 17.0, XcodeGen, zero third-party deps) with custom 1024x1024 radar-compass AppIcon.
-  - Completed two rounds of cross-model code review (`GPT-6.2 Astra`): fixed `AppStore.init()` definite-initialization, server config load/diff-PUT guard (`hasLoadedServerConfig` + `hasDraftSynced`), Keychain account-scoped Bark storage (`canonicalAccountScopeKey`), direct-only Bark test path (never sending local key to NodeSeeker or triggering 401 logout), `sinceId` multi-page fresh-cursor reset, `statsGeneration` out-of-order guard, `NotificationRouter` cold-launch deep-linking, and explicit `import Combine`.
-  - Verified green GitHub Actions macOS unsigned `.ipa` build (`47039905030`) and downloaded/checksummed artifact locally in `dist/`.
+  - Completed two rounds of cross-model code review (`GPT-6.2 Astra`) on initial client (`aff9e75` / Run `47039905030`).
+  - Audited end-to-end API/schema parity against live upgraded SG-Oracle backend (`20261203T051023Z`): fixed masked Bark credential protection (`bark_url`/`bark_key`/`bark_configured`/`bark_group`/`bark_sound` never echoed back as `****`), `POST /api/push/test-bark` omitting overrides to test saved server secrets, `GET /api/scheduler/status` nested `data.rssTask.{running, intervalSeconds}` decoding, `bot_token_configured` & `webhook_*` status display, clean `POST /auth/change-password` payload `{ oldPassword, newPassword }`, and in-flight save input lock (`12d78b0`).
+  - Re-reviewed by `GPT-6.2 Astra` (zero High findings) and verified green macOS build (`47041722686`) with local `.ipa` SHA256 confirmation.
