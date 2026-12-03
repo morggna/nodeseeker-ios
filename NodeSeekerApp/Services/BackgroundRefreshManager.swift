@@ -1,4 +1,5 @@
 import BackgroundTasks
+import Combine
 import Foundation
 import UserNotifications
 
@@ -165,11 +166,11 @@ final class BackgroundRefreshManager: NSObject, UNUserNotificationCenterDelegate
         let lastSeen = PreferencesStore.lastBackgroundPostId(for: scopeKey)
 
         do {
-            // Drain up to 3 pages (60 posts) until we overlap lastSeen or finish cursor/pages
             var collected: [NodeSeekerPost] = []
             var seenIds = Set<Int>()
             var pageNum = 1
             var cursor: String? = nil
+            var hitPageCapWithMore = false
 
             while pageNum <= 3 {
                 guard isSessionStillActive(session) else { return false }
@@ -187,11 +188,14 @@ final class BackgroundRefreshManager: NSObject, UNUserNotificationCenterDelegate
                 collected.append(contentsOf: unique)
 
                 if lastSeen == 0 {
-                    // Baseline sync: only first page needed to establish watermark
                     break
                 }
                 let reachedWatermark = resp.posts.contains { $0.id <= lastSeen }
                 if reachedWatermark || !resp.hasMore || unique.isEmpty {
+                    break
+                }
+                if pageNum == 3 {
+                    hitPageCapWithMore = true
                     break
                 }
                 pageNum += 1
@@ -219,7 +223,11 @@ final class BackgroundRefreshManager: NSObject, UNUserNotificationCenterDelegate
                 return true
             }
 
-            let deliveredMaxId = await postLocalNotifications(for: newMatches, session: session)
+            let deliveredMaxId = await postLocalNotifications(
+                for: newMatches,
+                truncated: hitPageCapWithMore,
+                session: session
+            )
             if let deliveredMaxId, deliveredMaxId > lastSeen, isSessionStillActive(session) {
                 PreferencesStore.setLastBackgroundPostId(deliveredMaxId, for: scopeKey)
                 return true
@@ -232,6 +240,7 @@ final class BackgroundRefreshManager: NSObject, UNUserNotificationCenterDelegate
 
     private func postLocalNotifications(
         for posts: [NodeSeekerPost],
+        truncated: Bool,
         session: NodeSeekerSession
     ) async -> Int? {
         guard isSessionStillActive(session) else { return nil }
@@ -241,7 +250,7 @@ final class BackgroundRefreshManager: NSObject, UNUserNotificationCenterDelegate
             return nil
         }
 
-        if posts.count <= 3 {
+        if posts.count <= 3 && !truncated {
             var highestDelivered: Int?
             for post in posts {
                 guard isSessionStillActive(session) else { break }
@@ -263,7 +272,6 @@ final class BackgroundRefreshManager: NSObject, UNUserNotificationCenterDelegate
                     try await center.add(req)
                     highestDelivered = max(highestDelivered ?? 0, post.id)
                 } catch {
-                    // Stop advancing watermark past an undelivered alert
                     break
                 }
             }
@@ -271,7 +279,9 @@ final class BackgroundRefreshManager: NSObject, UNUserNotificationCenterDelegate
         } else {
             guard isSessionStillActive(session) else { return nil }
             let content = UNMutableNotificationContent()
-            content.title = "NodeSeeker 命中 \(posts.count) 条新帖"
+            content.title = truncated
+                ? "NodeSeeker 命中 \(posts.count)+ 条新帖"
+                : "NodeSeeker 命中 \(posts.count) 条新帖"
             if let latest = posts.last {
                 content.body = "最新：\(latest.title)"
                 if let urlString = latest.webURL?.absoluteString {

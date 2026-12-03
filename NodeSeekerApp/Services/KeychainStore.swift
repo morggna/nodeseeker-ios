@@ -41,8 +41,21 @@ enum KeychainStore {
 
     // MARK: - Account-Scoped Local Bark URL (Stored in Keychain, never crosses server/account boundaries)
 
+    static func canonicalAccountScopeKey(serverURL: String, username: String) -> String {
+        let normalizedOriginAndPath: String
+        if var comps = URLComponents(string: serverURL) {
+            comps.scheme = comps.scheme?.lowercased()
+            comps.host = comps.host?.lowercased()
+            let raw = comps.url?.absoluteString ?? serverURL
+            normalizedOriginAndPath = raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+        } else {
+            normalizedOriginAndPath = serverURL
+        }
+        return "\(normalizedOriginAndPath)|\(username)"
+    }
+
     private static func barkAccountKey(serverURL: String, username: String) -> String {
-        "\(serverURL.lowercased())|\(username.lowercased())"
+        canonicalAccountScopeKey(serverURL: serverURL, username: username)
     }
 
     static func saveLocalBarkURL(_ url: String, serverURL: String, username: String) {
@@ -138,7 +151,7 @@ enum PreferencesStore {
     private static let defaults = UserDefaults.standard
 
     static func accountScopeKey(for session: NodeSeekerSession) -> String {
-        "\(session.serverURL.lowercased())|\(session.username.lowercased())"
+        KeychainStore.canonicalAccountScopeKey(serverURL: session.serverURL, username: session.username)
     }
 
     static var lastServerURL: String {

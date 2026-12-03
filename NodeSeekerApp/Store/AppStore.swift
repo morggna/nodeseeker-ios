@@ -324,12 +324,24 @@ final class AppStore: ObservableObject {
                 } else if resp.posts.isEmpty {
                     // Upgraded backend returned 0 posts newer than sinceId -> already up to date
                 } else if resp.hasMore {
-                    // More than one page arrived since last sync: reset cleanly to avoid a silent gap
-                    posts = resp.posts
+                    // More than one page arrived since last sync: fetch a fresh standard page (no sinceId)
+                    // so pagination cursor aligns with publication-date ordering instead of sinceId ordering.
+                    let freshResp = try await api.fetchPosts(
+                        session: session,
+                        limit: pageSize,
+                        page: 1,
+                        cursor: nil,
+                        sinceId: nil,
+                        category: selectedCategory,
+                        matchedOnly: matchedOnly,
+                        search: activeSearchQuery.isEmpty ? nil : activeSearchQuery
+                    )
+                    guard sGen == sessionGeneration, fGen == feedGeneration else { return }
+                    posts = freshResp.posts
                     feedPage = 1
-                    feedCursor = resp.nextCursor
-                    hasMoreFeed = resp.hasMore
-                    showToast("已刷新至最新 \(resp.posts.count) 条帖子")
+                    feedCursor = freshResp.nextCursor
+                    hasMoreFeed = freshResp.hasMore
+                    showToast("已刷新至最新 \(freshResp.posts.count) 条帖子")
                 } else {
                     // Upgraded sinceId returned complete contiguous delta (<= limit, hasMore == false)
                     let uniqueNew = resp.posts.filter { !existingIds.contains($0.id) }
@@ -345,13 +357,7 @@ final class AppStore: ObservableObject {
                 hasMoreFeed = resp.hasMore
             }
 
-            if matchedOnly,
-               let scope = currentAccountScopeKey,
-               let topId = posts.map(\.id).max(),
-               topId > PreferencesStore.lastBackgroundPostId(for: scope) {
-                PreferencesStore.setLastBackgroundPostId(topId, for: scope)
-            }
-            mergeDynamicCategories(from: resp.posts.map(\.category))
+            mergeDynamicCategories(from: posts.prefix(pageSize).map(\.category))
         } catch {
             guard sGen == sessionGeneration, fGen == feedGeneration else { return }
             if posts.isEmpty {
@@ -578,27 +584,30 @@ final class AppStore: ObservableObject {
             }
         }
 
-        var configLoaded = false
+        // Fetch ancillary statuses concurrently so config load isn't stalled before returning
+        Task { [weak self] in
+            guard let self else { return }
+            async let schedTask = try? self.api.fetchSchedulerStatus(session: session)
+            async let tgTask = try? self.api.fetchTelegramStatus(session: session)
+            let (sched, tg) = await (schedTask, tgTask)
+            guard sGen == self.sessionGeneration else { return }
+            if let sched { self.schedulerStatus = sched }
+            if let tg { self.telegramStatus = tg }
+        }
+
         do {
             let loadedConfig = try await api.fetchConfig(session: session)
             guard sGen == sessionGeneration else { return false }
             serverConfig = loadedConfig
             loadedServerConfigSnapshot = loadedConfig
             hasLoadedServerConfig = true
-            configLoaded = true
+            return true
         } catch {
             guard sGen == sessionGeneration else { return false }
             settingsLoadError = error.localizedDescription
             handleError(error, expectedGeneration: sGen, showToastOnRoot: showErrorToast)
+            return false
         }
-
-        if let sched = try? await api.fetchSchedulerStatus(session: session), sGen == sessionGeneration {
-            schedulerStatus = sched
-        }
-        if let tg = try? await api.fetchTelegramStatus(session: session), sGen == sessionGeneration {
-            telegramStatus = tg
-        }
-        return configLoaded
     }
 
     func saveServerConfig(_ draft: NodeSeekerConfig) async -> Bool {
@@ -636,11 +645,11 @@ final class AppStore: ObservableObject {
         KeychainStore.saveLocalBarkURL(trimmed, serverURL: session.serverURL, username: session.username)
     }
 
-    func testBark(url: String) async {
+    func testBark(url: String, serverAssisted: Bool) async {
         guard let session else { return }
         let sGen = sessionGeneration
         do {
-            let msg = try await api.testBarkPush(session: session, barkUrl: url)
+            let msg = try await api.testBarkPush(session: session, barkUrl: url, serverAssisted: serverAssisted)
             guard sGen == sessionGeneration else { return }
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             showToast(msg)
@@ -667,11 +676,6 @@ final class AppStore: ObservableObject {
         if enabled {
             let granted = await BackgroundRefreshManager.shared.requestNotificationPermission()
             backgroundRefreshEnabled = true
-            if let scope = currentAccountScopeKey,
-               let topId = posts.map(\.id).max(),
-               topId > PreferencesStore.lastBackgroundPostId(for: scope) {
-                PreferencesStore.setLastBackgroundPostId(topId, for: scope)
-            }
             if granted {
                 showToast("已开启后台刷新与命中本地通知")
             } else {

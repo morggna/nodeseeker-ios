@@ -4,6 +4,7 @@ struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
 
     @State private var draftConfig: NodeSeekerConfig = .empty
+    @State private var hasDraftSynced = false
     @State private var localBarkInput = ""
     @State private var isSavingConfig = false
     @State private var isTestingBark = false
@@ -109,7 +110,7 @@ struct SettingsView: View {
 
     private var rssAndPushSection: some View {
         Section {
-            if !store.hasLoadedServerConfig {
+            if !store.hasLoadedServerConfig || !hasDraftSynced {
                 HStack(spacing: 10) {
                     if store.isLoadingSettings {
                         ProgressView()
@@ -246,7 +247,7 @@ struct SettingsView: View {
                 Task {
                     isTestingBark = true
                     defer { isTestingBark = false }
-                    await store.testBark(url: activeBarkURL)
+                    await store.testBark(url: activeBarkURL, serverAssisted: serverHasBark)
                 }
             } label: {
                 HStack {
@@ -334,7 +335,7 @@ struct SettingsView: View {
     // MARK: - Helpers
 
     private var hasUnsavedServerChanges: Bool {
-        store.hasLoadedServerConfig && draftConfig != store.serverConfig
+        store.hasLoadedServerConfig && hasDraftSynced && draftConfig != store.serverConfig
     }
 
     private var intervalChoices: [Int] {
@@ -360,6 +361,7 @@ struct SettingsView: View {
         let loaded = await store.refreshSettings(showErrorToast: false)
         if loaded {
             draftConfig = store.serverConfig
+            hasDraftSynced = true
         }
         localBarkInput = store.localBarkTestURL
     }

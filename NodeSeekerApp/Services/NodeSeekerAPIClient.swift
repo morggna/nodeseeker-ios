@@ -706,8 +706,35 @@ final class NodeSeekerAPIClient {
         return NodeSeekerConfig.from(dict: payload)
     }
 
-    func testBarkPush(session: NodeSeekerSession, barkUrl: String) async throws -> String {
+    func testBarkDirectOnly(barkUrl: String, targetOpenURL: String) async throws -> String {
         let normalizedBark = try Self.normalizeAndValidateBarkURL(barkUrl)
+        guard let targetURL = URL(string: normalizedBark) else {
+            throw NodeSeekerAPIError.invalidURL("Bark 推送地址格式无效")
+        }
+        let barkPayload = try JSONSerialization.data(withJSONObject: [
+            "title": "NodeSeeker 测试推送",
+            "body": "来自 NodeSeeker iOS 客户端的 Bark 连通性测试成功",
+            "group": "NodeSeeker",
+            "url": targetOpenURL,
+        ])
+        var directReq = URLRequest(url: targetURL)
+        directReq.httpMethod = "POST"
+        directReq.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        directReq.httpBody = barkPayload
+        let data = try await executeDirectExternal(directReq)
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let code = JSONFlex.int(obj, "code"), code != 200 {
+            let msg = JSONFlex.nonEmptyString(obj, "message") ?? "Bark 返回状态 \(code)"
+            throw NodeSeekerAPIError.serverError(code, msg)
+        }
+        return "已通过本机直连发送 Bark 测试推送"
+    }
+
+    func testBarkPush(session: NodeSeekerSession, barkUrl: String, serverAssisted: Bool) async throws -> String {
+        let normalizedBark = try Self.normalizeAndValidateBarkURL(barkUrl)
+        guard serverAssisted else {
+            return try await testBarkDirectOnly(barkUrl: normalizedBark, targetOpenURL: session.serverURL)
+        }
         let body = try JSONSerialization.data(withJSONObject: [
             "bark_url": normalizedBark,
             "barkUrl": normalizedBark,
@@ -725,26 +752,7 @@ final class NodeSeekerAPIClient {
             try Self.checkEnvelopeSuccess(root)
             return JSONFlex.nonEmptyString(root, "message") ?? "服务端 Bark 测试推送已发送"
         } catch let NodeSeekerAPIError.serverError(code, _) where code == 404 || code == 405 {
-            guard let targetURL = URL(string: normalizedBark) else {
-                throw NodeSeekerAPIError.invalidURL("Bark 推送地址格式无效")
-            }
-            let barkPayload = try JSONSerialization.data(withJSONObject: [
-                "title": "NodeSeeker 测试推送",
-                "body": "来自 NodeSeeker iOS 客户端的 Bark 连通性测试成功",
-                "group": "NodeSeeker",
-                "url": session.serverURL,
-            ])
-            var directReq = URLRequest(url: targetURL)
-            directReq.httpMethod = "POST"
-            directReq.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-            directReq.httpBody = barkPayload
-            let data = try await executeDirectExternal(directReq)
-            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let code = JSONFlex.int(obj, "code"), code != 200 {
-                let msg = JSONFlex.nonEmptyString(obj, "message") ?? "Bark 返回状态 \(code)"
-                throw NodeSeekerAPIError.serverError(code, msg)
-            }
-            return "已通过客户端直连发送 Bark 测试推送"
+            return try await testBarkDirectOnly(barkUrl: normalizedBark, targetOpenURL: session.serverURL)
         }
     }
 
