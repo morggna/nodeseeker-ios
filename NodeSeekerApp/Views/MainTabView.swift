@@ -2,9 +2,12 @@ import SwiftUI
 
 struct MainTabView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.colorScheme) private var colorScheme
     @State private var selectedTab = 0
 
     var body: some View {
+        let palette = AppTheme.palette(for: colorScheme)
+
         TabView(selection: $selectedTab) {
             FeedView()
                 .tabItem {
@@ -30,6 +33,8 @@ struct MainTabView: View {
                 }
                 .tag(3)
         }
+        .tint(palette.activeBlue)
+        .toolbarBackground(palette.barBackground, for: .tabBar)
         .task {
             await store.bootstrapAfterLaunch()
         }

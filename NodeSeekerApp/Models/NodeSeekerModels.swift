@@ -116,6 +116,23 @@ enum NodeSeekerDateParser {
         return fullDateTimeFormatter.string(from: date)
     }
 
+    static func nodedailyTimeString(from raw: String?, now: Date = Date()) -> String {
+        guard let date = parse(raw) else { return raw ?? "" }
+        lock.lock()
+        defer { lock.unlock() }
+        let cal = Calendar.current
+        if cal.isDateInToday(date) {
+            return "今天 \(shortTimeFormatter.string(from: date))"
+        }
+        if cal.isDateInYesterday(date) {
+            return "昨天 \(shortTimeFormatter.string(from: date))"
+        }
+        if cal.component(.year, from: date) == cal.component(.year, from: now) {
+            return monthDayTimeFormatter.string(from: date)
+        }
+        return fullDateTimeFormatter.string(from: date)
+    }
+
     static func fullString(from raw: String?) -> String {
         guard let date = parse(raw) else { return raw ?? "—" }
         lock.lock()
@@ -148,7 +165,7 @@ enum CategoryCatalog {
         CategoryMeta(slug: "trade", label: "交易", icon: "tag.fill", tintHex: 0xE67E22),
         CategoryMeta(slug: "review", label: "测评", icon: "chart.bar.doc.horizontal.fill", tintHex: 0x8E44AD),
         CategoryMeta(slug: "tech", label: "技术", icon: "cpu.fill", tintHex: 0x2563EB),
-        CategoryMeta(slug: "daily", label: "日常", icon: "bubble.left.and.bubble.right.fill", tintHex: 0x16A34A),
+        CategoryMeta(slug: "daily", label: "每日", icon: "bubble.left.and.bubble.right.fill", tintHex: 0x16A34A),
         CategoryMeta(slug: "info", label: "情报", icon: "bolt.fill", tintHex: 0xDC2626),
         CategoryMeta(slug: "carpool", label: "拼车", icon: "person.2.fill", tintHex: 0x0891B2),
         CategoryMeta(slug: "promotion", label: "推广", icon: "megaphone.fill", tintHex: 0xD97706),
@@ -297,6 +314,10 @@ struct NodeSeekerPost: Identifiable, Codable, Equatable, Hashable, Sendable {
 
     var relativeTime: String {
         NodeSeekerDateParser.relativeString(from: pubDate.isEmpty ? createdAt : pubDate)
+    }
+
+    var nodedailyTime: String {
+        NodeSeekerDateParser.nodedailyTimeString(from: pubDate.isEmpty ? createdAt : pubDate)
     }
 
     var cleanMemo: String {
@@ -635,6 +656,30 @@ struct TelegramStatus: Equatable, Sendable {
 
 // MARK: - Local App Preferences
 
+enum PostOpenMode: String, CaseIterable, Identifiable {
+    case inAppNative
+    case inAppSafari
+    case externalSafari
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .inAppNative: return "应用内原生详情（默认）"
+        case .inAppSafari: return "内置 Safari"
+        case .externalSafari: return "外部 Safari"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .inAppNative: return "原生详情"
+        case .inAppSafari: return "内置 Safari"
+        case .externalSafari: return "外部 Safari"
+        }
+    }
+}
+
 enum AppearanceMode: String, CaseIterable, Identifiable {
     case system
     case light
@@ -645,8 +690,16 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .system: return "跟随系统"
-        case .light: return "浅色"
-        case .dark: return "深色"
+        case .light: return "浅色模式"
+        case .dark: return "暗夜星空"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max"
+        case .dark: return "moon.stars"
         }
     }
 

@@ -142,6 +142,7 @@ enum PreferencesStore {
         static let lastServerURL = "nodeseeker.lastServerURL"
         static let appearance = "nodeseeker.appearance"
         static let openExternalSafari = "nodeseeker.openExternalSafari"
+        static let postOpenMode = "nodeseeker.postOpenMode"
         static let backgroundRefreshEnabled = "nodeseeker.backgroundRefreshEnabled"
         static let lastBackgroundPostIdPrefix = "nodeseeker.bgWatermark."
         static let searchHistoryPrefix = "nodeseeker.searchHistory."
@@ -177,9 +178,21 @@ enum PreferencesStore {
         set { defaults.set(newValue.rawValue, forKey: Keys.appearance) }
     }
 
-    static var openInExternalSafari: Bool {
-        get { defaults.bool(forKey: Keys.openExternalSafari) }
-        set { defaults.set(newValue, forKey: Keys.openExternalSafari) }
+    static var postOpenMode: PostOpenMode {
+        get {
+            if let raw = defaults.string(forKey: Keys.postOpenMode),
+               let mode = PostOpenMode(rawValue: raw) {
+                return mode
+            }
+            if defaults.bool(forKey: Keys.openExternalSafari) {
+                return .externalSafari
+            }
+            return .inAppNative
+        }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.postOpenMode)
+            defaults.set(newValue == .externalSafari, forKey: Keys.openExternalSafari)
+        }
     }
 
     static var backgroundRefreshEnabled: Bool {

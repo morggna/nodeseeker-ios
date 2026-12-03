@@ -3,6 +3,7 @@ import SwiftUI
 
 struct StatsView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var categoryChartStyle: CategoryChartStyle = .bar
 
@@ -13,53 +14,59 @@ struct StatsView: View {
     }
 
     var body: some View {
+        let palette = AppTheme.palette(for: colorScheme)
+
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 16) {
-                    kpiGrid
+            ZStack {
+                StarfieldBackground()
 
-                    Picker("统计周期", selection: Binding(
-                        get: { store.statsTimeframe },
-                        set: { store.changeStatsTimeframe($0) }
-                    )) {
-                        ForEach(StatsTimeframe.allCases) { tf in
-                            Text(tf.label).tag(tf)
+                ScrollView {
+                    VStack(spacing: 16) {
+                        kpiGrid(palette: palette)
+
+                        Picker("统计周期", selection: Binding(
+                            get: { store.statsTimeframe },
+                            set: { store.changeStatsTimeframe($0) }
+                        )) {
+                            ForEach(StatsTimeframe.allCases) { tf in
+                                Text(tf.label).tag(tf)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
+                        hourlyActivityCard(palette: palette)
+                        categoryBreakdownCard(palette: palette)
+
+                        if let lastUpdate = store.stats?.lastUpdate {
+                            HStack {
+                                Image(systemName: "clock")
+                                Text("最近入库：\(NodeSeekerDateParser.fullString(from: lastUpdate))")
+                            }
+                            .font(.caption)
+                            .foregroundStyle(palette.textMuted)
+                            .padding(.top, 2)
                         }
                     }
-                    .pickerStyle(.segmented)
-
-                    hourlyActivityCard
-                    categoryBreakdownCard
-
-                    if let lastUpdate = store.stats?.lastUpdate {
-                        HStack {
-                            Image(systemName: "clock")
-                            Text("最近入库：\(NodeSeekerDateParser.fullString(from: lastUpdate))")
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 2)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                }
+                .refreshable {
+                    await store.refreshStats(showErrorToast: true)
+                }
+                .overlay {
+                    if store.isLoadingStats && store.stats == nil && store.charts == nil {
+                        ProgressView("正在加载统计图表…")
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
             }
-            .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("统计")
-            .refreshable {
-                await store.refreshStats(showErrorToast: true)
-            }
-            .overlay {
-                if store.isLoadingStats && store.stats == nil && store.charts == nil {
-                    ProgressView("正在加载统计图表…")
-                }
-            }
+            .toolbarBackground(palette.barBackground, for: .navigationBar)
         }
     }
 
     // MARK: - KPI Cards
 
-    private var kpiGrid: some View {
+    private func kpiGrid(palette: AppPalette) -> some View {
         let s = store.stats
         let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
         return LazyVGrid(columns: columns, spacing: 12) {
@@ -67,59 +74,75 @@ struct StatsView: View {
                 title: "总收录帖数",
                 value: formatNumber(s?.totalPosts),
                 icon: "tray.full.fill",
-                tint: .blue
+                tint: palette.activeBlue,
+                palette: palette
             )
             kpiCard(
                 title: "今日新帖",
                 value: formatNumber(s?.todayPosts),
                 icon: "flame.fill",
-                tint: .orange
+                tint: Color(hex: 0xF59E0B),
+                palette: palette
             )
             kpiCard(
                 title: "今日命中",
                 value: formatNumber(s?.todayPushed),
                 icon: "sparkles",
-                tint: .green
+                tint: palette.isDark ? Color(hex: 0x4ADE80) : Color(hex: 0x15803D),
+                palette: palette
             )
             kpiCard(
                 title: "订阅规则",
                 value: formatNumber(s?.totalSubscriptions ?? store.subscriptions.count),
                 icon: "bell.badge.fill",
-                tint: .purple
+                tint: palette.indigoGlow,
+                palette: palette
             )
         }
     }
 
-    private func kpiCard(title: String, value: String, icon: String, tint: Color) -> some View {
+    private func kpiCard(
+        title: String,
+        value: String,
+        icon: String,
+        tint: Color,
+        palette: AppPalette
+    ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Image(systemName: icon)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(tint)
                     .frame(width: 28, height: 28)
-                    .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 Spacer()
             }
             Text(value)
                 .font(.system(.title2, design: .rounded).weight(.bold))
+                .foregroundStyle(palette.textPrimary)
                 .monospacedDigit()
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             Text(title)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.textSecondary)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            Color(uiColor: .secondarySystemGroupedBackground),
+            palette.cardSurface,
             in: RoundedRectangle(cornerRadius: 14, style: .continuous)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(palette.cardBorder, lineWidth: 1)
+        )
+        .shadow(color: palette.cardShadow, radius: palette.isDark ? 6 : 3, y: 2)
     }
 
     // MARK: - 24h Posting Activity Chart
 
-    private var hourlyActivityCard: some View {
+    private func hourlyActivityCard(palette: AppPalette) -> some View {
         let hourly = store.charts?.hourly ?? []
         let total24h = hourly.reduce(0) { $0 + $1.count }
         let peak = hourly.max(by: { $0.count < $1.count })
@@ -130,9 +153,10 @@ struct StatsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("近 24 小时发帖趋势")
                         .font(.headline)
+                        .foregroundStyle(palette.textPrimary)
                     Text("共 \(total24h) 帖" + (peak.map { " · 峰值 \($0.count) 帖/时" } ?? ""))
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.textSecondary)
                 }
                 Spacer()
             }
@@ -140,7 +164,7 @@ struct StatsView: View {
             if hourly.isEmpty {
                 Text("暂无 24 小时数据")
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.textSecondary)
                     .frame(maxWidth: .infinity, minHeight: 160)
             } else {
                 Chart(hourly) { point in
@@ -150,7 +174,10 @@ struct StatsView: View {
                     )
                     .foregroundStyle(
                         LinearGradient(
-                            colors: [Color.accentColor.opacity(0.32), Color.accentColor.opacity(0.02)],
+                            colors: [
+                                palette.activeBlue.opacity(0.36),
+                                palette.indigoGlow.opacity(0.04),
+                            ],
                             startPoint: .top,
                             endPoint: .bottom
                         )
@@ -161,46 +188,64 @@ struct StatsView: View {
                         x: .value("小时", point.hour),
                         y: .value("发帖数", point.count)
                     )
-                    .foregroundStyle(Color.accentColor)
-                    .lineStyle(StrokeStyle(lineWidth: 2.2))
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [palette.activeBlue, palette.indigoGlow],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .lineStyle(StrokeStyle(lineWidth: 2.3))
                     .interpolationMethod(.catmullRom)
 
                     BarMark(
                         x: .value("小时", point.hour),
                         y: .value("发帖数", point.count)
                     )
-                    .foregroundStyle(Color.accentColor.opacity(0.22))
+                    .foregroundStyle(palette.activeBlue.opacity(0.22))
                     .cornerRadius(3)
                 }
                 .chartXAxis {
                     AxisMarks(values: [0, 6, 12, 18, 23]) { value in
-                        AxisGridLine()
+                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                            .foregroundStyle(palette.divider)
                         AxisValueLabel {
                             if let idx = value.as(Int.self) {
                                 let label = HourlyStatPoint(hour: idx, count: 0, customLabel: nil)
                                     .displayHourLabel(referenceNow: referenceNow)
                                 Text(label)
                                     .font(.caption2)
+                                    .foregroundStyle(palette.textMuted)
                             }
                         }
                     }
                 }
                 .chartYAxis {
-                    AxisMarks(position: .leading)
+                    AxisMarks(position: .leading) { _ in
+                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                            .foregroundStyle(palette.divider)
+                        AxisValueLabel()
+                            .foregroundStyle(palette.textMuted)
+                    }
                 }
                 .frame(height: 190)
             }
         }
         .padding(16)
         .background(
-            Color(uiColor: .secondarySystemGroupedBackground),
+            palette.cardSurface,
             in: RoundedRectangle(cornerRadius: 16, style: .continuous)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(palette.cardBorder, lineWidth: 1)
+        )
+        .shadow(color: palette.cardShadow, radius: palette.isDark ? 6 : 3, y: 2)
     }
 
     // MARK: - Category Breakdown Chart
 
-    private var categoryBreakdownCard: some View {
+    private func categoryBreakdownCard(palette: AppPalette) -> some View {
         let categories = Array((store.charts?.category ?? []).prefix(8))
         let totalCount = max(1, categories.reduce(0) { $0 + $1.count })
 
@@ -209,9 +254,10 @@ struct StatsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("板块分布")
                         .font(.headline)
+                        .foregroundStyle(palette.textPrimary)
                     Text("周期：\(store.statsTimeframe.label) · Top \(categories.count)")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.textSecondary)
                 }
                 Spacer()
                 Picker("样式", selection: $categoryChartStyle) {
@@ -226,7 +272,7 @@ struct StatsView: View {
             if categories.isEmpty {
                 Text("暂无板块分布数据")
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.textSecondary)
                     .frame(maxWidth: .infinity, minHeight: 160)
             } else if categoryChartStyle == .bar {
                 Chart(categories) { item in
@@ -239,7 +285,7 @@ struct StatsView: View {
                     .annotation(position: .trailing, alignment: .leading, spacing: 6) {
                         Text("\(item.count)")
                             .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(palette.textMuted)
                     }
                 }
                 .chartXAxis(.hidden)
@@ -247,6 +293,7 @@ struct StatsView: View {
                     AxisMarks(position: .leading) { _ in
                         AxisValueLabel()
                             .font(.caption)
+                            .foregroundStyle(palette.textSecondary)
                     }
                 }
                 .frame(height: CGFloat(max(160, categories.count * 32)))
@@ -272,11 +319,12 @@ struct StatsView: View {
                                     .frame(width: 9, height: 9)
                                 Text(item.meta.label)
                                     .font(.caption.weight(.medium))
+                                    .foregroundStyle(palette.textPrimary)
                                     .lineLimit(1)
                                 Spacer()
                                 Text("\(item.count) (\(pct)%)")
                                     .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(palette.textMuted)
                             }
                         }
                     }
@@ -285,9 +333,14 @@ struct StatsView: View {
         }
         .padding(16)
         .background(
-            Color(uiColor: .secondarySystemGroupedBackground),
+            palette.cardSurface,
             in: RoundedRectangle(cornerRadius: 16, style: .continuous)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(palette.cardBorder, lineWidth: 1)
+        )
+        .shadow(color: palette.cardShadow, radius: palette.isDark ? 6 : 3, y: 2)
     }
 
     private func formatNumber(_ value: Int?) -> String {

@@ -45,8 +45,8 @@ final class AppStore: ObservableObject {
     @Published var appearanceMode: AppearanceMode {
         didSet { PreferencesStore.appearanceMode = appearanceMode }
     }
-    @Published var openInExternalSafari: Bool {
-        didSet { PreferencesStore.openInExternalSafari = openInExternalSafari }
+    @Published var postOpenMode: PostOpenMode {
+        didSet { PreferencesStore.postOpenMode = postOpenMode }
     }
     @Published var backgroundRefreshEnabled: Bool {
         didSet {
@@ -79,7 +79,7 @@ final class AppStore: ObservableObject {
         session = restored
         lastServerURL = restored?.serverURL ?? PreferencesStore.lastServerURL
         appearanceMode = PreferencesStore.appearanceMode
-        openInExternalSafari = PreferencesStore.openInExternalSafari
+        postOpenMode = PreferencesStore.postOpenMode
         backgroundRefreshEnabled = PreferencesStore.backgroundRefreshEnabled
 
         if let restored {

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var draftConfig: NodeSeekerConfig = .empty
     @State private var hasDraftSynced = false
@@ -18,18 +19,31 @@ struct SettingsView: View {
     private let intervalOptions = [15, 30, 60, 120, 300, 600]
 
     var body: some View {
+        let palette = AppTheme.palette(for: colorScheme)
+
         NavigationStack {
-            Form {
-                accountSection
-                rssAndPushSection
-                barkSection
-                telegramStatusSection
-                localPreferencesSection
-                aboutSection
+            ZStack {
+                StarfieldBackground()
+
+                Form {
+                    accountSection(palette: palette)
+                    rssAndPushSection(palette: palette)
+                    barkSection(palette: palette)
+                    telegramStatusSection(palette: palette)
+                    localPreferencesSection(palette: palette)
+                    aboutSection(palette: palette)
+                }
+                .scrollContentBackground(.hidden)
+                .refreshable {
+                    await reloadSettings()
+                }
             }
             .navigationTitle("设置")
-            .refreshable {
-                await reloadSettings()
+            .toolbarBackground(palette.barBackground, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    ThemeModeMenuButton()
+                }
             }
             .task {
                 localBarkInput = store.localBarkTestURL
@@ -60,7 +74,7 @@ struct SettingsView: View {
 
     // MARK: - Sections
 
-    private var accountSection: some View {
+    private func accountSection(palette: AppPalette) -> some View {
         Section("账号与服务器") {
             if let session = store.session {
                 LabeledContent("服务器", value: session.serverURL)
@@ -117,9 +131,10 @@ struct SettingsView: View {
                 Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right")
             }
         }
+        .listRowBackground(palette.cardSurfaceOpaque)
     }
 
-    private var rssAndPushSection: some View {
+    private func rssAndPushSection(palette: AppPalette) -> some View {
         Section {
             if !store.hasLoadedServerConfig || !hasDraftSynced {
                 HStack(spacing: 10) {
@@ -208,9 +223,10 @@ struct SettingsView: View {
         } footer: {
             Text("仅在成功拉取服务端配置后按变更字段增量保存；脱敏凭证字段留空时不会覆盖服务端原值。")
         }
+        .listRowBackground(palette.cardSurfaceOpaque)
     }
 
-    private var barkSection: some View {
+    private func barkSection(palette: AppPalette) -> some View {
         let serverHasBark = store.hasLoadedServerConfig && hasDraftSynced && store.serverConfig.serverSupportsBark
         let hasNewServerInput = !newBarkUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !newBarkKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -361,9 +377,10 @@ struct SettingsView: View {
                 Text("当前后端暂未提供服务端 Bark 配置字段；测试按钮将由本机直接向该 HTTPS Bark 地址发送一条连通性测试通知，不携带 NodeSeeker 会话令牌。")
             }
         }
+        .listRowBackground(palette.cardSurfaceOpaque)
     }
 
-    private var telegramStatusSection: some View {
+    private func telegramStatusSection(palette: AppPalette) -> some View {
         Section("Telegram 与 Webhook 状态") {
             let tg = store.telegramStatus
             LabeledContent("Bot 配置") {
@@ -395,24 +412,29 @@ struct SettingsView: View {
                 }
             }
         }
+        .listRowBackground(palette.cardSurfaceOpaque)
     }
 
-    private var localPreferencesSection: some View {
+    private func localPreferencesSection(palette: AppPalette) -> some View {
         Section {
-            Toggle("后台刷新命中通知", isOn: Binding(
-                get: { store.backgroundRefreshEnabled },
-                set: { enabled in
-                    Task { await store.enableBackgroundRefresh(enabled) }
+            Picker("帖子默认打开方式", selection: $store.postOpenMode) {
+                ForEach(PostOpenMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
                 }
-            ))
-
-            Toggle("在外部 Safari 打开帖子", isOn: $store.openInExternalSafari)
+            }
 
             Picker("外观模式", selection: $store.appearanceMode) {
                 ForEach(AppearanceMode.allCases) { mode in
                     Text(mode.label).tag(mode)
                 }
             }
+
+            Toggle("后台刷新命中通知", isOn: Binding(
+                get: { store.backgroundRefreshEnabled },
+                set: { enabled in
+                    Task { await store.enableBackgroundRefresh(enabled) }
+                }
+            ))
 
             Button(role: .destructive) {
                 store.clearLocalCache()
@@ -422,17 +444,33 @@ struct SettingsView: View {
         } header: {
             Text("本机偏好")
         } footer: {
-            Text("默认使用应用内浏览器（SFSafariViewController）打开帖子；如需复用系统 Safari 登录态或已通过验证的 Cookie，可开启“在外部 Safari 打开帖子”。后台刷新由 iOS 系统按电量与使用习惯自动调度。")
+            Text("列表内点击帖子默认进入原生详情页，支持一键切换“网页原帖”内置浏览器（持久化 Cookie，可直接完成校验、登录与回复）；外部链接及通知跳转将在 Safari 中打开。外观支持浅色、暗夜星空与跟随系统。")
         }
+        .listRowBackground(palette.cardSurfaceOpaque)
     }
 
-    private var aboutSection: some View {
+    private func aboutSection(palette: AppPalette) -> some View {
         Section("关于") {
-            LabeledContent("客户端", value: "NodeSeeker iOS")
-            LabeledContent("版本", value: "1.0.0 (1)")
+            HStack(spacing: 12) {
+                BrandLogoView(size: 36, showBadgeContainer: true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("NodeSeeker iOS")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Nodedaily 暗夜星空与亮色双主题")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text("v1.1.0 (2)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 2)
+
             LabeledContent("Bundle ID", value: "net.nouo.nodeseeker")
                 .font(.caption)
         }
+        .listRowBackground(palette.cardSurfaceOpaque)
     }
 
     // MARK: - Helpers

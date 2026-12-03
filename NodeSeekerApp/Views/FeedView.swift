@@ -3,31 +3,40 @@ import UIKit
 
 struct FeedView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
 
     @State private var searchText = ""
+    @State private var selectedPost: NodeSeekerPost?
     @State private var safariItem: SafariSheetItem?
     @State private var showBookmarksSheet = false
 
     var body: some View {
+        let palette = AppTheme.palette(for: colorScheme)
+
         NavigationStack {
-            VStack(spacing: 0) {
-                filterBar
-                Divider().opacity(0.45)
+            ZStack {
+                StarfieldBackground()
 
-                if !store.searchHistory.isEmpty && !searchText.isEmpty && searchText != store.activeSearchQuery {
-                    searchHistoryStrip
+                VStack(spacing: 0) {
+                    filterBar(palette: palette)
+                    Rectangle()
+                        .fill(palette.divider)
+                        .frame(height: 0.6)
+
+                    if !store.searchHistory.isEmpty && !searchText.isEmpty && searchText != store.activeSearchQuery {
+                        searchHistoryStrip(palette: palette)
+                    }
+
+                    contentBody(palette: palette)
                 }
-
-                contentBody
             }
-            .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle("动态")
-            .navigationBarTitleDisplayMode(.large)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(palette.barBackground, for: .navigationBar)
             .searchable(
                 text: $searchText,
                 placement: .navigationBarDrawer(displayMode: .always),
-                prompt: "输入关键词后按回车搜索 (FTS5)"
+                prompt: "输入搜索内容并按回车 (FTS5)"
             )
             .onSubmit(of: .search) {
                 let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -42,13 +51,24 @@ struct FeedView: View {
                 }
             }
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .principal) {
+                    HStack(spacing: 7) {
+                        BrandLogoView(size: 20)
+                        Text("NodeSeeker")
+                            .font(.system(size: 18, weight: .bold, design: .rounded))
+                            .foregroundStyle(palette.textPrimary)
+                    }
+                }
+
+                ToolbarItemGroup(placement: .topBarLeading) {
                     Button {
                         showBookmarksSheet = true
                     } label: {
                         Image(systemName: store.bookmarkedPosts.isEmpty ? "bookmark" : "bookmark.fill")
                     }
                     .accessibilityLabel("本地收藏")
+
+                    ThemeModeMenuButton()
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
@@ -62,25 +82,36 @@ struct FeedView: View {
                         HStack(spacing: 4) {
                             Image(systemName: store.matchedOnly ? "sparkles" : "line.3.horizontal.decrease.circle")
                             Text(store.matchedOnly ? "仅看命中" : "全部")
-                                .font(.subheadline.weight(.medium))
+                                .font(.caption.weight(.semibold))
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(
-                            store.matchedOnly ? Color.orange.opacity(0.18) : Color.secondary.opacity(0.12),
+                            store.matchedOnly ? palette.matchedHighlightBg : palette.controlSurface,
                             in: Capsule()
                         )
-                        .foregroundStyle(store.matchedOnly ? Color.orange : Color.primary)
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(
+                                    store.matchedOnly ? palette.matchedBorder : palette.controlBorder,
+                                    lineWidth: 0.8
+                                )
+                        )
+                        .foregroundStyle(store.matchedOnly ? palette.matchedHighlightText : palette.textPrimary)
                     }
                     .buttonStyle(.plain)
                 }
+            }
+            .navigationDestination(item: $selectedPost) { post in
+                PostDetailView(post: post)
+                    .environmentObject(store)
             }
             .sheet(item: $safariItem) { item in
                 SafariView(url: item.url)
                     .ignoresSafeArea()
             }
             .sheet(isPresented: $showBookmarksSheet) {
-                BookmarksSheetView(onOpenPost: openPost)
+                BookmarksSheetView()
                     .environmentObject(store)
             }
         }
@@ -88,21 +119,20 @@ struct FeedView: View {
 
     // MARK: - Filter Bar
 
-    private var filterBar: some View {
+    private func filterBar(palette: AppPalette) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                categoryChip(title: "全部", slug: nil, tint: .accentColor)
+                categoryChip(title: "全部分类", slug: nil, palette: palette)
                 ForEach(store.availableCategories) { meta in
-                    categoryChip(title: meta.label, slug: meta.slug, tint: meta.color)
+                    categoryChip(title: meta.label, slug: meta.slug, palette: palette)
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
             .padding(.vertical, 10)
         }
-        .background(Color(uiColor: .systemGroupedBackground))
     }
 
-    private func categoryChip(title: String, slug: String?, tint: Color) -> some View {
+    private func categoryChip(title: String, slug: String?, palette: AppPalette) -> some View {
         let isSelected = store.selectedCategory == slug
         return Button {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -110,27 +140,27 @@ struct FeedView: View {
         } label: {
             Text(title)
                 .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                .foregroundStyle(isSelected ? .white : .primary)
+                .foregroundStyle(isSelected ? Color.white : palette.textSecondary)
                 .padding(.horizontal, 13)
-                .padding(.vertical, 6.5)
+                .padding(.vertical, 6)
                 .background(
-                    isSelected ? tint : Color(uiColor: .secondarySystemGroupedBackground),
+                    isSelected ? palette.activeBlue : palette.controlSurface,
                     in: Capsule()
                 )
                 .overlay(
                     Capsule()
-                        .strokeBorder(isSelected ? Color.clear : Color.primary.opacity(0.08), lineWidth: 0.8)
+                        .strokeBorder(isSelected ? Color.clear : palette.controlBorder, lineWidth: 0.8)
                 )
         }
         .buttonStyle(.plain)
     }
 
-    private var searchHistoryStrip: some View {
+    private func searchHistoryStrip(palette: AppPalette) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 Text("历史:")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.textMuted)
                 ForEach(store.searchHistory, id: \.self) { term in
                     Button {
                         searchText = term
@@ -144,8 +174,9 @@ struct FeedView: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-                        .foregroundStyle(.primary)
+                        .background(palette.controlSurface, in: Capsule())
+                        .overlay(Capsule().strokeBorder(palette.controlBorder, lineWidth: 0.8))
+                        .foregroundStyle(palette.textPrimary)
                     }
                     .buttonStyle(.plain)
                 }
@@ -153,24 +184,23 @@ struct FeedView: View {
                     store.clearSearchHistory()
                 }
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.textMuted)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
             .padding(.vertical, 8)
         }
-        .background(Color(uiColor: .systemGroupedBackground))
     }
 
     // MARK: - Feed Content
 
     @ViewBuilder
-    private var contentBody: some View {
+    private func contentBody(palette: AppPalette) -> some View {
         if store.isLoadingFeed && store.posts.isEmpty {
             VStack(spacing: 12) {
                 ProgressView()
                 Text("正在拉取最新帖子…")
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.textSecondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let err = store.feedError, store.posts.isEmpty {
@@ -207,21 +237,20 @@ struct FeedView: View {
             }
         } else {
             ScrollView {
-                LazyVStack(spacing: 10) {
-                    if !store.searchHistory.isEmpty && store.activeSearchQuery.isEmpty && searchText.isEmpty {
-                        // Subtle quick history row only when user wants fast access? Keep feed clean!
-                        EmptyView()
-                    }
-
+                LazyVStack(spacing: 11) {
                     ForEach(store.posts) { post in
                         PostRowView(
                             post: post,
                             isBookmarked: store.isBookmarked(post),
                             onTap: { openPost(post) },
-                            onToggleBookmark: { store.toggleBookmark(post) },
+                            onOpenNativeDetail: { selectedPost = post },
+                            onOpenInAppSafari: {
+                                if let url = post.webURL { safariItem = SafariSheetItem(url: url) }
+                            },
                             onOpenExternalSafari: {
                                 if let url = post.webURL { openURL(url) }
                             },
+                            onToggleBookmark: { store.toggleBookmark(post) },
                             onCopyLink: {
                                 if let url = post.webURL {
                                     UIPasteboard.general.string = url.absoluteString
@@ -234,7 +263,7 @@ struct FeedView: View {
                         }
                     }
 
-                    footerLoader
+                    footerLoader(palette: palette)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
@@ -246,29 +275,35 @@ struct FeedView: View {
     }
 
     @ViewBuilder
-    private var footerLoader: some View {
+    private func footerLoader(palette: AppPalette) -> some View {
         if store.isLoadingMoreFeed {
             HStack(spacing: 8) {
                 ProgressView()
                 Text("正在加载更多…")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.textSecondary)
             }
             .padding(.vertical, 16)
         } else if !store.hasMoreFeed && !store.posts.isEmpty {
             Text("已加载全部结果")
                 .font(.caption)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(palette.textMuted)
                 .padding(.vertical, 16)
         }
     }
 
     private func openPost(_ post: NodeSeekerPost) {
-        guard let url = post.webURL else { return }
-        if store.openInExternalSafari {
-            openURL(url)
-        } else {
-            safariItem = SafariSheetItem(url: url)
+        switch store.postOpenMode {
+        case .inAppNative:
+            selectedPost = post
+        case .inAppSafari:
+            if let url = post.webURL {
+                safariItem = SafariSheetItem(url: url)
+            }
+        case .externalSafari:
+            if let url = post.webURL {
+                openURL(url)
+            }
         }
     }
 }
@@ -277,35 +312,40 @@ struct FeedView: View {
 
 struct BookmarksSheetView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
-    let onOpenPost: (NodeSeekerPost) -> Void
+    @State private var selectedPost: NodeSeekerPost?
+    @State private var safariItem: SafariSheetItem?
 
     var body: some View {
         NavigationStack {
-            Group {
+            ZStack {
+                StarfieldBackground()
+
                 if store.bookmarkedPosts.isEmpty {
                     ContentUnavailableView(
                         "暂无收藏",
                         systemImage: "bookmark",
-                        description: Text("在动态列表中长按任意帖子即可加入本地收藏")
+                        description: Text("在动态列表长按或帖子详情右上角即可加入本地收藏")
                     )
                 } else {
                     ScrollView {
-                        LazyVStack(spacing: 10) {
+                        LazyVStack(spacing: 11) {
                             ForEach(store.bookmarkedPosts) { post in
                                 PostRowView(
                                     post: post,
                                     isBookmarked: true,
-                                    onTap: {
-                                        dismiss()
-                                        onOpenPost(post)
+                                    onTap: { openBookmark(post) },
+                                    onOpenNativeDetail: { selectedPost = post },
+                                    onOpenInAppSafari: {
+                                        if let url = post.webURL { safariItem = SafariSheetItem(url: url) }
                                     },
-                                    onToggleBookmark: { store.toggleBookmark(post) },
                                     onOpenExternalSafari: {
                                         if let url = post.webURL { openURL(url) }
                                     },
+                                    onToggleBookmark: { store.toggleBookmark(post) },
                                     onCopyLink: {
                                         if let url = post.webURL {
                                             UIPasteboard.general.string = url.absoluteString
@@ -317,7 +357,6 @@ struct BookmarksSheetView: View {
                         }
                         .padding(14)
                     }
-                    .background(Color(uiColor: .systemGroupedBackground))
                 }
             }
             .navigationTitle("本地收藏 (\(store.bookmarkedPosts.count))")
@@ -327,6 +366,25 @@ struct BookmarksSheetView: View {
                     Button("完成") { dismiss() }
                 }
             }
+            .navigationDestination(item: $selectedPost) { post in
+                PostDetailView(post: post)
+                    .environmentObject(store)
+            }
+            .sheet(item: $safariItem) { item in
+                SafariView(url: item.url)
+                    .ignoresSafeArea()
+            }
+        }
+    }
+
+    private func openBookmark(_ post: NodeSeekerPost) {
+        switch store.postOpenMode {
+        case .inAppNative:
+            selectedPost = post
+        case .inAppSafari:
+            if let url = post.webURL { safariItem = SafariSheetItem(url: url) }
+        case .externalSafari:
+            if let url = post.webURL { openURL(url) }
         }
     }
 }

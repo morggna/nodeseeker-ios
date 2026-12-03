@@ -3,66 +3,76 @@ import UIKit
 
 struct SubscriptionsView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var showCreateSheet = false
     @State private var editingSubscription: KeywordSubscription?
     @State private var viewingMatchesFor: KeywordSubscription?
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if store.isLoadingSubscriptions && store.subscriptions.isEmpty {
-                    ProgressView("加载订阅规则…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if store.subscriptions.isEmpty {
-                    ContentUnavailableView {
-                        Label("暂无关键词订阅", systemImage: "bell.slash")
-                    } description: {
-                        Text("创建关键词、板块或作者监控规则，新帖命中时自动高亮与推送")
-                    } actions: {
-                        Button("新建规则") {
-                            showCreateSheet = true
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                } else {
-                    List {
-                        Section {
-                            ForEach(store.subscriptions) { sub in
-                                Button {
-                                    viewingMatchesFor = sub
-                                } label: {
-                                    subscriptionRow(sub)
-                                }
-                                .buttonStyle(.plain)
-                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                    Button(role: .destructive) {
-                                        Task { await store.deleteSubscription(sub) }
-                                    } label: {
-                                        Label("删除", systemImage: "trash")
-                                    }
+        let palette = AppTheme.palette(for: colorScheme)
 
-                                    Button {
-                                        editingSubscription = sub
-                                    } label: {
-                                        Label("编辑", systemImage: "pencil")
-                                    }
-                                    .tint(.blue)
-                                }
+        NavigationStack {
+            ZStack {
+                StarfieldBackground()
+
+                Group {
+                    if store.isLoadingSubscriptions && store.subscriptions.isEmpty {
+                        ProgressView("加载订阅规则…")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if store.subscriptions.isEmpty {
+                        ContentUnavailableView {
+                            Label("暂无关键词订阅", systemImage: "bell.slash")
+                        } description: {
+                            Text("创建关键词、板块或作者监控规则，新帖命中时自动高亮与推送")
+                        } actions: {
+                            Button("新建规则") {
+                                showCreateSheet = true
                             }
-                        } header: {
-                            Text("共 \(store.subscriptions.count) 条规则 · 点击查看命中帖子")
-                        } footer: {
-                            Text("同一规则内填写多个关键词时为“同时包含（AND）”匹配；左滑可编辑或删除。")
+                            .buttonStyle(.borderedProminent)
                         }
-                    }
-                    .listStyle(.insetGrouped)
-                    .refreshable {
-                        await store.refreshSubscriptions(showErrorToast: true)
+                    } else {
+                        List {
+                            Section {
+                                ForEach(store.subscriptions) { sub in
+                                    Button {
+                                        viewingMatchesFor = sub
+                                    } label: {
+                                        subscriptionRow(sub, palette: palette)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .listRowBackground(palette.cardSurfaceOpaque)
+                                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                        Button(role: .destructive) {
+                                            Task { await store.deleteSubscription(sub) }
+                                        } label: {
+                                            Label("删除", systemImage: "trash")
+                                        }
+
+                                        Button {
+                                            editingSubscription = sub
+                                        } label: {
+                                            Label("编辑", systemImage: "pencil")
+                                        }
+                                        .tint(palette.activeBlue)
+                                    }
+                                }
+                            } header: {
+                                Text("共 \(store.subscriptions.count) 条规则 · 点击查看命中帖子")
+                            } footer: {
+                                Text("同一规则内填写多个关键词时为“同时包含（AND）”匹配；左滑可编辑或删除。")
+                            }
+                        }
+                        .listStyle(.insetGrouped)
+                        .scrollContentBackground(.hidden)
+                        .refreshable {
+                            await store.refreshSubscriptions(showErrorToast: true)
+                        }
                     }
                 }
             }
             .navigationTitle("订阅")
+            .toolbarBackground(palette.barBackground, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -88,7 +98,7 @@ struct SubscriptionsView: View {
         }
     }
 
-    private func subscriptionRow(_ sub: KeywordSubscription) -> some View {
+    private func subscriptionRow(_ sub: KeywordSubscription, palette: AppPalette) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 6) {
                 if !sub.keywords.isEmpty {
@@ -96,24 +106,26 @@ struct SubscriptionsView: View {
                         if idx > 0 {
                             Text("+")
                                 .font(.caption2.weight(.bold))
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(palette.textMuted)
                         }
                         Text(kw)
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(palette.categoryPillText)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
-                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                            .background(palette.categoryPillBackground, in: Capsule())
+                            .overlay(Capsule().strokeBorder(palette.categoryPillBorder, lineWidth: 0.7))
                     }
                 } else {
                     Text(sub.displayTitle)
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.textPrimary)
                 }
 
                 Spacer(minLength: 4)
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(palette.textMuted)
             }
 
             HStack(spacing: 8) {
@@ -121,24 +133,24 @@ struct SubscriptionsView: View {
                     let meta = CategoryCatalog.meta(for: cat)
                     Label(meta.label, systemImage: meta.icon)
                         .font(.caption)
-                        .foregroundStyle(meta.color)
+                        .foregroundStyle(palette.categoryPillText)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2.5)
-                        .background(meta.color.opacity(0.12), in: Capsule())
+                        .background(palette.categoryPillBackground, in: Capsule())
                 }
                 if let creator = sub.creator, !creator.isEmpty {
                     Label("@\(creator)", systemImage: "person.fill")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.textSecondary)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2.5)
-                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                        .background(palette.controlSurface, in: Capsule())
                 }
                 Spacer()
                 if let created = sub.createdAt {
                     Text(NodeSeekerDateParser.relativeString(from: created))
                         .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(palette.textMuted)
                 }
             }
         }
@@ -258,64 +270,72 @@ struct SubscriptionMatchesSheet: View {
     @State private var cursor: String?
     @State private var requestGen: UInt64 = 0
     @State private var errorText: String?
+    @State private var selectedPost: NodeSeekerPost?
     @State private var safariItem: SafariSheetItem?
 
     var body: some View {
         NavigationStack {
-            Group {
-                if isLoading && posts.isEmpty {
-                    ProgressView("查询命中帖子…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let errorText, posts.isEmpty {
-                    ContentUnavailableView {
-                        Label("加载失败", systemImage: "exclamationmark.triangle")
-                    } description: {
-                        Text(errorText)
-                    } actions: {
-                        Button("重试") { Task { await loadInitial() } }
-                            .buttonStyle(.borderedProminent)
-                    }
-                } else if posts.isEmpty {
-                    ContentUnavailableView(
-                        "暂无命中帖子",
-                        systemImage: "sparkles",
-                        description: Text("目前尚未匹配到符合“\(subscription.displayTitle)”的帖子")
-                    )
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 10) {
-                            ForEach(posts) { post in
-                                PostRowView(
-                                    post: post,
-                                    isBookmarked: store.isBookmarked(post),
-                                    onTap: { openPost(post) },
-                                    onToggleBookmark: { store.toggleBookmark(post) },
-                                    onOpenExternalSafari: {
-                                        if let url = post.webURL { openURL(url) }
-                                    },
-                                    onCopyLink: {
-                                        if let url = post.webURL {
-                                            UIPasteboard.general.string = url.absoluteString
-                                            store.showToast("已复制帖子链接")
+            ZStack {
+                StarfieldBackground()
+
+                Group {
+                    if isLoading && posts.isEmpty {
+                        ProgressView("查询命中帖子…")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if let errorText, posts.isEmpty {
+                        ContentUnavailableView {
+                            Label("加载失败", systemImage: "exclamationmark.triangle")
+                        } description: {
+                            Text(errorText)
+                        } actions: {
+                            Button("重试") { Task { await loadInitial() } }
+                                .buttonStyle(.borderedProminent)
+                        }
+                    } else if posts.isEmpty {
+                        ContentUnavailableView(
+                            "暂无命中帖子",
+                            systemImage: "sparkles",
+                            description: Text("目前尚未匹配到符合“\(subscription.displayTitle)”的帖子")
+                        )
+                    } else {
+                        ScrollView {
+                            LazyVStack(spacing: 11) {
+                                ForEach(posts) { post in
+                                    PostRowView(
+                                        post: post,
+                                        isBookmarked: store.isBookmarked(post),
+                                        onTap: { openPost(post) },
+                                        onOpenNativeDetail: { selectedPost = post },
+                                        onOpenInAppSafari: {
+                                            if let url = post.webURL { safariItem = SafariSheetItem(url: url) }
+                                        },
+                                        onOpenExternalSafari: {
+                                            if let url = post.webURL { openURL(url) }
+                                        },
+                                        onToggleBookmark: { store.toggleBookmark(post) },
+                                        onCopyLink: {
+                                            if let url = post.webURL {
+                                                UIPasteboard.general.string = url.absoluteString
+                                                store.showToast("已复制帖子链接")
+                                            }
+                                        }
+                                    )
+                                    .task {
+                                        if hasMore && !isLoadingMore && post.id == posts.last?.id {
+                                            await loadMore()
                                         }
                                     }
-                                )
-                                .task {
-                                    if hasMore && !isLoadingMore && post.id == posts.last?.id {
-                                        await loadMore()
-                                    }
+                                }
+                                if isLoadingMore {
+                                    ProgressView()
+                                        .padding(.vertical, 14)
                                 }
                             }
-                            if isLoadingMore {
-                                ProgressView()
-                                    .padding(.vertical, 14)
-                            }
+                            .padding(14)
                         }
-                        .padding(14)
-                    }
-                    .background(Color(uiColor: .systemGroupedBackground))
-                    .refreshable {
-                        await loadInitial()
+                        .refreshable {
+                            await loadInitial()
+                        }
                     }
                 }
             }
@@ -328,6 +348,10 @@ struct SubscriptionMatchesSheet: View {
             }
             .task {
                 await loadInitial()
+            }
+            .navigationDestination(item: $selectedPost) { post in
+                PostDetailView(post: post)
+                    .environmentObject(store)
             }
             .sheet(item: $safariItem) { item in
                 SafariView(url: item.url)
@@ -401,11 +425,13 @@ struct SubscriptionMatchesSheet: View {
     }
 
     private func openPost(_ post: NodeSeekerPost) {
-        guard let url = post.webURL else { return }
-        if store.openInExternalSafari {
-            openURL(url)
-        } else {
-            safariItem = SafariSheetItem(url: url)
+        switch store.postOpenMode {
+        case .inAppNative:
+            selectedPost = post
+        case .inAppSafari:
+            if let url = post.webURL { safariItem = SafariSheetItem(url: url) }
+        case .externalSafari:
+            if let url = post.webURL { openURL(url) }
         }
     }
 }

@@ -67,7 +67,8 @@ jobs:
           test -f "$APP_PATH/Info.plist"
 
           SHORT_SHA="$(git rev-parse --short=7 HEAD)"
-          ARTIFACT_NAME="NodeSeeker-1.0.0-${SHORT_SHA}-unsigned"
+          APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")"
+          ARTIFACT_NAME="NodeSeeker-${APP_VERSION}-${SHORT_SHA}-unsigned"
           STAGE_DIR="$RUNNER_TEMP/ipa-stage"
           OUT_IPA="$RUNNER_TEMP/${ARTIFACT_NAME}.ipa"
 
