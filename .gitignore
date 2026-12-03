@@ -1,0 +1,9 @@
+.DS_Store
+NodeSeeker.xcodeproj/
+NodeSeekerApp/Info.plist
+build/
+DerivedData/
+dist/
+*.ipa
+*.xcarchive
+*.xcuserstate

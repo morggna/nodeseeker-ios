@@ -1,0 +1,92 @@
+name: iOS Unsigned IPA
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-unsigned-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          xcodebuild -version
+
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate
+          test -f NodeSeekerApp/Info.plist
+          xcodebuild -list -project NodeSeeker.xcodeproj
+
+      - name: Archive unsigned Release iOS app
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project NodeSeeker.xcodeproj \
+            -scheme NodeSeeker \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/NodeSeeker.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            archive
+
+      - name: Package unsigned .ipa and verify bundle
+        id: package
+        run: |
+          set -euo pipefail
+          APP_PATH="$RUNNER_TEMP/NodeSeeker.xcarchive/Products/Applications/NodeSeeker.app"
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/NodeSeeker"
+          test -f "$APP_PATH/Info.plist"
+
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          ARTIFACT_NAME="NodeSeeker-1.0.0-${SHORT_SHA}-unsigned"
+          STAGE_DIR="$RUNNER_TEMP/ipa-stage"
+          OUT_IPA="$RUNNER_TEMP/${ARTIFACT_NAME}.ipa"
+
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR/Payload"
+          cp -R "$APP_PATH" "$STAGE_DIR/Payload/NodeSeeker.app"
+
+          (cd "$STAGE_DIR" && zip -qry "$OUT_IPA" Payload)
+          ls -lh "$OUT_IPA"
+          shasum -a 256 "$OUT_IPA"
+          unzip -l "$OUT_IPA" | head -n 40
+
+          echo "artifact_name=${ARTIFACT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "ipa_path=${OUT_IPA}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload unsigned .ipa artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: ${{ steps.package.outputs.ipa_path }}
+          retention-days: 30
+          if-no-files-found: error
