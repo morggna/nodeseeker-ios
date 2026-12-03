@@ -124,17 +124,20 @@ enum PostHTMLFetcher {
     // MARK: - Structural Cloudflare Gate Detection (avoids false positives on user post text)
 
     private static func isStructuralCloudflareChallenge(_ html: String) -> Bool {
-        // Inspect only the document head / challenge shell (first 8 KB) to avoid matching user-authored post prose
-        let headPrefix = String(html.prefix(8192)).lowercased()
-        if headPrefix.contains("<title>just a moment")
-            || headPrefix.contains("<title>attention required")
-            || headPrefix.contains("window._cf_chl_opt")
-            || headPrefix.contains("id=\"challenge-running\"")
-            || headPrefix.contains("id=\"challenge-form\"")
-            || headPrefix.contains("/cdn-cgi/challenge-platform/") {
-            return true
+        // Only treat as a Cloudflare gate when there is no post article markup and the <head> / challenge shell matches
+        let lower = html.lowercased()
+        if lower.contains("post-content") {
+            return false
         }
-        return false
+        let headEnd = lower.range(of: "</head>")?.upperBound ?? lower.index(lower.startIndex, offsetBy: min(4096, lower.count))
+        let headSlice = String(lower[..<headEnd])
+        let bodyPrefix = String(lower.prefix(4096))
+        return headSlice.contains("<title>just a moment")
+            || headSlice.contains("<title>attention required")
+            || bodyPrefix.contains("window._cf_chl_opt")
+            || bodyPrefix.contains("id=\"challenge-running\"")
+            || bodyPrefix.contains("id=\"challenge-form\"")
+            || headSlice.contains("/cdn-cgi/challenge-platform/")
     }
 
     // MARK: - Nesting-Aware Safe HTML Extraction for NodeSeek Posts
@@ -254,8 +257,8 @@ enum PostHTMLFetcher {
             guard let endLoc = contentEnd,
                   let swiftRange = Range(NSRange(location: openMatch.range.location, length: endLoc - openMatch.range.location), in: html)
             else {
-                searchLocation = contentStart
-                continue
+                // Malformed/unclosed <article> reaches EOF; stop scanning linearly to avoid O(N^2) rescanning
+                break
             }
 
             let inner = ns.substring(with: NSRange(location: contentStart, length: max(0, endLoc - contentStart)))

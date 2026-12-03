@@ -505,7 +505,7 @@ struct PostDetailView: View {
     }
 
     private func loadNativePostIfNeeded() async {
-        guard fetchState == .idle else { return }
+        if case .loaded = fetchState { return }
         await loadNativePost(force: false)
     }
 
@@ -520,14 +520,16 @@ struct PostDetailView: View {
         let gen = loadGeneration
         fetchState = .loading
 
+        defer {
+            if gen == loadGeneration, case .loading = fetchState {
+                fetchState = .idle
+            }
+        }
+
         let result = await PostHTMLFetcher.fetch(postURL: url)
         guard gen == loadGeneration else { return }
 
         if Task.isCancelled || result == .idle {
-            // Reset so SwiftUI task restart can cleanly retry instead of spinning forever
-            if case .loading = fetchState {
-                fetchState = .idle
-            }
             return
         }
         fetchState = result
@@ -606,7 +608,10 @@ struct NodeSeekEmbeddedWebView: UIViewRepresentable {
         if scheme == "about" {
             return url.absoluteString.lowercased() == "about:blank"
         }
-        guard scheme == "https", let host = url.host?.lowercased() else { return false }
+        guard scheme == "https",
+              url.port == nil || url.port == 443,
+              let host = url.host?.lowercased()
+        else { return false }
         return host == "nodeseek.com"
             || host.hasSuffix(".nodeseek.com")
             || host == "challenges.cloudflare.com"
@@ -695,7 +700,10 @@ struct NodeSeekEmbeddedWebView: UIViewRepresentable {
             for navigationAction: WKNavigationAction,
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
-            guard navigationAction.targetFrame == nil, let targetURL = navigationAction.request.url else {
+            guard navigationAction.targetFrame == nil,
+                  navigationAction.navigationType == .linkActivated,
+                  let targetURL = navigationAction.request.url
+            else {
                 return nil
             }
             if NodeSeekEmbeddedWebView.isTrustedTopLevelURL(targetURL) {
