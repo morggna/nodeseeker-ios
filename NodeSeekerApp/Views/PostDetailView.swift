@@ -16,6 +16,7 @@ struct PostDetailView: View {
     @State private var loadGeneration: UInt64 = 0
     @State private var safariSheet: SafariSheetItem?
     @State private var lightboxItem: LightboxImageItem?
+    @State private var manualActionTask: Task<Void, Never>?
     @StateObject private var webController = EmbeddedWebController()
 
     enum ReaderMode: String, CaseIterable, Identifiable {
@@ -71,7 +72,8 @@ struct PostDetailView: View {
 
                 Menu {
                     Button {
-                        Task { await loadNativePost(force: true) }
+                        manualActionTask?.cancel()
+                        manualActionTask = Task { await loadNativePost(force: true) }
                     } label: {
                         Label("刷新原帖内容", systemImage: "arrow.clockwise")
                     }
@@ -105,6 +107,10 @@ struct PostDetailView: View {
         }
         .task(id: post.postId) {
             await loadNativePostIfNeeded()
+        }
+        .onDisappear {
+            manualActionTask?.cancel()
+            manualActionTask = nil
         }
         .sheet(item: $safariSheet) { item in
             SafariView(url: item.url)
@@ -377,7 +383,8 @@ struct PostDetailView: View {
 
             if parsed.hasNextPage {
                 Button {
-                    Task { await loadNextCommentsPage() }
+                    manualActionTask?.cancel()
+                    manualActionTask = Task { await loadNextCommentsPage() }
                 } label: {
                     HStack(spacing: 8) {
                         Spacer()
@@ -468,7 +475,7 @@ struct PostDetailView: View {
         palette: AppPalette,
         isCompact: Bool = false
     ) -> some View {
-        VStack(alignment: .leading, spacing: isCompact ? 8 : 12) {
+        LazyVStack(alignment: .leading, spacing: isCompact ? 8 : 12) {
             ForEach(blocks) { block in
                 switch block {
                 case let .heading(_, level, text):
@@ -570,10 +577,19 @@ struct PostDetailView: View {
                     )
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                case let .image(_, url):
-                    CachedPostImageView(url: url) { image, imageURL in
-                        lightboxItem = LightboxImageItem(previewImage: image, url: imageURL)
-                    }
+                case let .image(_, url, autoLoad):
+                    CachedPostImageView(
+                        url: url,
+                        allowAutoLoad: autoLoad,
+                        onTapImage: { image, imageURL in
+                            lightboxItem = LightboxImageItem(previewImage: image, url: imageURL)
+                        },
+                        onOpenExternalURL: { externalURL in
+                            if let safe = PostHTMLFetcher.resolveSafeHTTPSURL(externalURL.absoluteString) {
+                                safariSheet = SafariSheetItem(url: safe)
+                            }
+                        }
+                    )
                 }
             }
         }

@@ -21,7 +21,7 @@ enum ImageLoadProfile: String, Sendable {
     var maxPixelDimension: Int {
         switch self {
         case .avatar: return 160
-        case .inlineImage: return 1400
+        case .inlineImage: return 1080
         case .lightbox: return 2400
         }
     }
@@ -32,12 +32,36 @@ enum ImageLoadProfile: String, Sendable {
 }
 
 enum PublicNetworkGuard {
+    private static let firstPartyImageDomains: [String] = [
+        "nodeseek.com",
+        "nodeseek.cc",
+    ]
+
+    /// Individually vetted single-operator public image CDN hosts (excludes multi-tenant worker/pages/bucket platforms).
+    private static let vettedThirdPartyImageHosts: Set<String> = [
+        "i.imgur.com",
+        "s2.loli.net",
+        "i.ibb.co",
+        "i.postimg.cc",
+        "files.catbox.moe",
+        "telegra.ph",
+        "pic.imgdb.cn",
+    ]
+
     static func isNodeSeekHost(_ host: String) -> Bool {
         let lower = host.lowercased()
         return lower == "nodeseek.com" || lower.hasSuffix(".nodeseek.com")
     }
 
-    static func isAllowedURL(_ url: URL, restrictToNodeSeek: Bool) -> Bool {
+    static func isTrustedAutoImageHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        if firstPartyImageDomains.contains(where: { lower == $0 || lower.hasSuffix(".\($0)") }) {
+            return true
+        }
+        return vettedThirdPartyImageHosts.contains(lower)
+    }
+
+    static func isAllowedURL(_ url: URL, restrictToNodeSeek: Bool, requireTrustedAutoImageHost: Bool = false) -> Bool {
         guard let scheme = url.scheme?.lowercased(),
               scheme == "https",
               url.port == nil || url.port == 443,
@@ -45,8 +69,11 @@ enum PublicNetworkGuard {
               !host.isEmpty
         else { return false }
 
-        if restrictToNodeSeek && !isNodeSeekHost(host) {
-            return false
+        if restrictToNodeSeek {
+            return isNodeSeekHost(host)
+        }
+        if requireTrustedAutoImageHost {
+            return isTrustedAutoImageHost(host)
         }
         return !isObviouslyNonPublicHostName(host)
     }
@@ -70,45 +97,6 @@ enum PublicNetworkGuard {
             return !isPublicIPv6(addr6)
         }
         return false
-    }
-
-    /// Resolves the hostname via `getaddrinfo` and verifies EVERY resolved IPv4/IPv6 address is globally routable.
-    static func resolvesExclusivelyToPublicAddresses(host: String) -> Bool {
-        let cleanHost = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        guard !isObviouslyNonPublicHostName(cleanHost) else { return false }
-
-        var hints = addrinfo(
-            ai_flags: AI_ADDRCONFIG,
-            ai_family: AF_UNSPEC,
-            ai_socktype: SOCK_STREAM,
-            ai_protocol: 0,
-            ai_addrlen: 0,
-            ai_canonname: nil,
-            ai_addr: nil,
-            ai_next: nil
-        )
-        var res: UnsafeMutablePointer<addrinfo>?
-        let err = getaddrinfo(cleanHost, "443", &hints, &res)
-        guard err == 0, let first = res else { return false }
-        defer { freeaddrinfo(first) }
-
-        var sawAddress = false
-        var cursor: UnsafeMutablePointer<addrinfo>? = first
-        while let current = cursor {
-            defer { cursor = current.pointee.ai_next }
-            guard let sa = current.pointee.ai_addr else { continue }
-            if current.pointee.ai_family == AF_INET {
-                sawAddress = true
-                let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-                let ip = UInt32(bigEndian: sin.sin_addr.s_addr)
-                if !isPublicIPv4(ip) { return false }
-            } else if current.pointee.ai_family == AF_INET6 {
-                sawAddress = true
-                let sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
-                if !isPublicIPv6(sin6.sin6_addr) { return false }
-            }
-        }
-        return sawAddress
     }
 
     private static func isPublicIPv4(_ ip: UInt32) -> Bool {
@@ -176,7 +164,11 @@ private final class PublicImageRedirectDelegate: NSObject, URLSessionTaskDelegat
     ) {
         guard let nextURL = request.url,
               let host = nextURL.host?.lowercased(),
-              PublicNetworkGuard.isAllowedURL(nextURL, restrictToNodeSeek: restrictToNodeSeek)
+              PublicNetworkGuard.isAllowedURL(
+                  nextURL,
+                  restrictToNodeSeek: restrictToNodeSeek,
+                  requireTrustedAutoImageHost: true
+              )
         else {
             completionHandler(nil)
             return
@@ -188,11 +180,7 @@ private final class PublicImageRedirectDelegate: NSObject, URLSessionTaskDelegat
         } else {
             sanitized.setValue(nil, forHTTPHeaderField: "Referer")
         }
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            let ok = PublicNetworkGuard.resolvesExclusivelyToPublicAddresses(host: host)
-            completionHandler(ok ? sanitized : nil)
-        }
+        completionHandler(sanitized)
     }
 }
 
@@ -203,6 +191,7 @@ actor RemoteImageLoader {
 
     private static let maxSourcePixels = 36_000_000 // 36 MP decompression bomb guard
     private static let maxSourceEdge = 12_000
+    private static let maxConcurrentDownloads = 4
 
     private final class InFlightEntry {
         let task: Task<UIImage?, Never>
@@ -212,6 +201,12 @@ actor RemoteImageLoader {
         }
     }
 
+    private enum WaiterState {
+        case pending
+        case cancelled
+        case queued(CheckedContinuation<Bool, Never>)
+    }
+
     private let cache = NSCache<NSString, UIImage>()
     private let avatarSession: URLSession
     private let generalSession: URLSession
@@ -219,30 +214,41 @@ actor RemoteImageLoader {
     private let generalRedirectDelegate = PublicImageRedirectDelegate(restrictToNodeSeek: false)
     private var inFlight: [String: InFlightEntry] = [:]
     private var cacheGeneration: UInt64 = 0
+    private var activeDownloadCount = 0
+    private var downloadWaitQueue: [UUID] = []
+    private var pendingWaiters: [UUID: WaiterState] = [:]
 
     private init() {
-        cache.countLimit = 180
-        cache.totalCostLimit = 48 * 1024 * 1024
+        cache.countLimit = 120
+        cache.totalCostLimit = 32 * 1024 * 1024
 
-        let sharedCache = URLCache(memoryCapacity: 16 * 1024 * 1024, diskCapacity: 80 * 1024 * 1024)
+        let sharedCache = URLCache(memoryCapacity: 12 * 1024 * 1024, diskCapacity: 60 * 1024 * 1024)
 
-        let avatarCfg = URLSessionConfiguration.default
-        avatarCfg.timeoutIntervalForRequest = 15
-        avatarCfg.timeoutIntervalForResource = 25
-        avatarCfg.urlCache = sharedCache
-        avatarCfg.requestCachePolicy = .returnCacheDataElseLoad
+        let avatarCfg = Self.makeImageSessionConfiguration(cache: sharedCache)
         avatarSession = URLSession(configuration: avatarCfg, delegate: avatarRedirectDelegate, delegateQueue: nil)
 
-        let generalCfg = URLSessionConfiguration.default
-        generalCfg.timeoutIntervalForRequest = 15
-        generalCfg.timeoutIntervalForResource = 25
-        generalCfg.urlCache = sharedCache
-        generalCfg.requestCachePolicy = .returnCacheDataElseLoad
+        let generalCfg = Self.makeImageSessionConfiguration(cache: sharedCache)
         generalSession = URLSession(configuration: generalCfg, delegate: generalRedirectDelegate, delegateQueue: nil)
     }
 
+    private static func makeImageSessionConfiguration(cache: URLCache) -> URLSessionConfiguration {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 25
+        cfg.urlCache = cache
+        cfg.requestCachePolicy = .returnCacheDataElseLoad
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpCookieStorage = nil
+        return cfg
+    }
+
     func load(url: URL, profile: ImageLoadProfile) async -> UIImage? {
-        guard PublicNetworkGuard.isAllowedURL(url, restrictToNodeSeek: profile.restrictToNodeSeekHosts),
+        guard PublicNetworkGuard.isAllowedURL(
+            url,
+            restrictToNodeSeek: profile.restrictToNodeSeekHosts,
+            requireTrustedAutoImageHost: true
+        ),
               let host = url.host?.lowercased()
         else { return nil }
 
@@ -258,7 +264,7 @@ actor RemoteImageLoader {
         } else {
             let activeSession = profile.restrictToNodeSeekHosts ? avatarSession : generalSession
             let task = Task<UIImage?, Never> {
-                await Self.downloadAndDownsample(
+                await self.performBoundedDownload(
                     url: url,
                     host: host,
                     profile: profile,
@@ -284,6 +290,81 @@ actor RemoteImageLoader {
             cache.setObject(image, forKey: key as NSString, cost: max(1024, cost))
         }
         return result
+    }
+
+    private func performBoundedDownload(
+        url: URL,
+        host: String,
+        profile: ImageLoadProfile,
+        session: URLSession
+    ) async -> UIImage? {
+        let acquired = await acquireDownloadSlot()
+        guard acquired else { return nil }
+        defer { releaseDownloadSlot() }
+        return await Self.downloadAndDownsample(url: url, host: host, profile: profile, session: session)
+    }
+
+    private func acquireDownloadSlot() async -> Bool {
+        if Task.isCancelled { return false }
+        if activeDownloadCount < Self.maxConcurrentDownloads {
+            activeDownloadCount += 1
+            return true
+        }
+        let waiterID = UUID()
+        pendingWaiters[waiterID] = .pending
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                Task { await self.enqueueDownloadWaiter(id: waiterID, continuation: continuation) }
+            }
+        } onCancel: {
+            Task { await self.cancelQueuedDownload(id: waiterID) }
+        }
+    }
+
+    private func enqueueDownloadWaiter(id: UUID, continuation: CheckedContinuation<Bool, Never>) {
+        guard let state = pendingWaiters.removeValue(forKey: id) else {
+            continuation.resume(returning: false)
+            return
+        }
+        if case .cancelled = state {
+            continuation.resume(returning: false)
+            return
+        }
+        if Task.isCancelled {
+            continuation.resume(returning: false)
+            return
+        }
+        if activeDownloadCount < Self.maxConcurrentDownloads {
+            activeDownloadCount += 1
+            continuation.resume(returning: true)
+            return
+        }
+        pendingWaiters[id] = .queued(continuation)
+        downloadWaitQueue.append(id)
+    }
+
+    private func cancelQueuedDownload(id: UUID) {
+        guard let state = pendingWaiters[id] else { return }
+        switch state {
+        case .pending:
+            pendingWaiters[id] = .cancelled
+        case .cancelled:
+            break
+        case let .queued(continuation):
+            pendingWaiters.removeValue(forKey: id)
+            continuation.resume(returning: false)
+        }
+    }
+
+    private func releaseDownloadSlot() {
+        while !downloadWaitQueue.isEmpty {
+            let nextID = downloadWaitQueue.removeFirst()
+            if case let .queued(continuation)? = pendingWaiters.removeValue(forKey: nextID) {
+                continuation.resume(returning: true)
+                return
+            }
+        }
+        activeDownloadCount = max(0, activeDownloadCount - 1)
     }
 
     private func releaseWaiter(key: String, entry: InFlightEntry, waiterID: UUID) {
@@ -312,11 +393,7 @@ actor RemoteImageLoader {
         profile: ImageLoadProfile,
         session: URLSession
     ) async -> UIImage? {
-        // Verify DNS resolves strictly to globally routable public IPs before opening connection
-        let isPublic = await Task.detached(priority: .userInitiated) {
-            PublicNetworkGuard.resolvesExclusivelyToPublicAddresses(host: host)
-        }.value
-        guard isPublic, !Task.isCancelled else { return nil }
+        guard !Task.isCancelled else { return nil }
 
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
@@ -443,6 +520,9 @@ struct AvatarView: View {
                 loadedPair = (url, img)
             }
         }
+        .onDisappear {
+            loadedPair = nil
+        }
     }
 
     private var initialLetter: String {
@@ -473,19 +553,48 @@ struct CachedPostImageView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     let url: URL
-    let onTap: (UIImage, URL) -> Void
+    var allowAutoLoad: Bool = true
+    let onTapImage: (UIImage, URL) -> Void
+    let onOpenExternalURL: (URL) -> Void
 
     @State private var loadedPair: (url: URL, image: UIImage)?
     @State private var didFail = false
+    @State private var userRequestedURL: URL?
+
+    private var isTrustedAutoHost: Bool {
+        PublicNetworkGuard.isAllowedURL(url, restrictToNodeSeek: false, requireTrustedAutoImageHost: true)
+    }
+
+    private var shouldAutoLoad: Bool {
+        isTrustedAutoHost && (allowAutoLoad || userRequestedURL == url)
+    }
 
     var body: some View {
         let palette = AppTheme.palette(for: colorScheme)
         let matchingImage = (loadedPair?.url == url) ? loadedPair?.image : nil
 
         Group {
-            if let matchingImage {
+            if !isTrustedAutoHost {
+                imageActionCard(
+                    icon: "photo.badge.arrow.down",
+                    title: "外链图片（点击查看）",
+                    trailingIcon: "arrow.up.right",
+                    palette: palette
+                ) {
+                    onOpenExternalURL(url)
+                }
+            } else if !shouldAutoLoad {
+                imageActionCard(
+                    icon: "photo.on.rectangle.angled",
+                    title: "点击加载图片",
+                    trailingIcon: "arrow.down.circle",
+                    palette: palette
+                ) {
+                    userRequestedURL = url
+                }
+            } else if let matchingImage {
                 Button {
-                    onTap(matchingImage, url)
+                    onTapImage(matchingImage, url)
                 } label: {
                     Image(uiImage: matchingImage)
                         .resizable()
@@ -508,11 +617,12 @@ struct CachedPostImageView: View {
                     .overlay(ProgressView())
             }
         }
-        .task(id: url) {
+        .task(id: "\(url.absoluteString)|\(userRequestedURL == url)") {
             if loadedPair?.url != url {
                 loadedPair = nil
             }
             didFail = false
+            guard shouldAutoLoad else { return }
             let img = await RemoteImageLoader.shared.load(url: url, profile: .inlineImage)
             if !Task.isCancelled {
                 if let img {
@@ -522,6 +632,47 @@ struct CachedPostImageView: View {
                 }
             }
         }
+        .onDisappear {
+            loadedPair = nil
+        }
+    }
+
+    private func imageActionCard(
+        icon: String,
+        title: String,
+        trailingIcon: String,
+        palette: AppPalette,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.subheadline)
+                    .foregroundStyle(palette.activeBlue)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.textPrimary)
+                    Text(url.host ?? url.absoluteString)
+                        .font(.caption2)
+                        .foregroundStyle(palette.textMuted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer()
+                Image(systemName: trailingIcon)
+                    .font(.caption)
+                    .foregroundStyle(palette.textMuted)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(palette.controlSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(palette.controlBorder, lineWidth: 0.8)
+            )
+        }
+        .buttonStyle(.plain)
     }
 }
 
