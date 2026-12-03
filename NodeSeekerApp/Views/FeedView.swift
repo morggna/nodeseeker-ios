@@ -52,8 +52,8 @@ struct FeedView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .principal) {
-                    HStack(spacing: 7) {
-                        BrandLogoView(size: 20)
+                    HStack(spacing: 8) {
+                        BrandLogoView(size: 23)
                         Text("NodeSeeker")
                             .font(.system(size: 18, weight: .bold, design: .rounded))
                             .foregroundStyle(palette.textPrimary)

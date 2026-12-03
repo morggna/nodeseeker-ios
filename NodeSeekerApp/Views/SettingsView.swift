@@ -461,7 +461,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text("v1.1.0 (2)")
+                Text("v1.1.1 (3)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }

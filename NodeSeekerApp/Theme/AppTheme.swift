@@ -217,7 +217,7 @@ struct BrandLogoView: View {
                     )
                 NodedailyLogoShape()
                     .fill(palette.textPrimary)
-                    .frame(width: size * 0.66, height: size * 0.66)
+                    .frame(width: size * 0.74, height: size * 0.74)
             }
             .frame(width: size, height: size)
         } else {

@@ -1,18 +1,7 @@
 import Foundation
+import SwiftUI
 
-enum PostContentBlock: Identifiable, Equatable, Sendable {
-    case paragraph(id: Int, text: String, links: [PostInlineLink])
-    case code(id: Int, code: String)
-    case image(id: Int, url: URL)
-
-    var id: Int {
-        switch self {
-        case let .paragraph(id, _, _): return id
-        case let .code(id, _): return id
-        case let .image(id, _): return id
-        }
-    }
-}
+// MARK: - Rich Parsed Post Models
 
 struct PostInlineLink: Identifiable, Equatable, Sendable {
     let id: Int
@@ -20,17 +9,55 @@ struct PostInlineLink: Identifiable, Equatable, Sendable {
     let url: URL
 }
 
+enum PostContentBlock: Identifiable, Equatable, Sendable {
+    case heading(id: Int, level: Int, text: String)
+    case paragraph(id: Int, attributed: AttributedString, plainText: String, links: [PostInlineLink])
+    case quote(id: Int, text: String)
+    case list(id: Int, items: [String], ordered: Bool)
+    case code(id: Int, code: String)
+    case image(id: Int, url: URL)
+
+    var id: Int {
+        switch self {
+        case let .heading(id, _, _): return id
+        case let .paragraph(id, _, _, _): return id
+        case let .quote(id, _): return id
+        case let .list(id, _, _): return id
+        case let .code(id, _): return id
+        case let .image(id, _): return id
+        }
+    }
+}
+
+struct ParsedPostAuthor: Equatable, Sendable {
+    let name: String
+    let userId: Int?
+    let avatarURL: URL?
+    let isOP: Bool
+    let roleTag: String?
+}
+
 struct ParsedPostComment: Identifiable, Equatable, Sendable {
-    let id: Int
-    let floor: Int
-    let author: String
+    let id: String
+    let stableKey: String?
+    let floor: Int?
+    let author: ParsedPostAuthor
     let timestamp: String?
     let blocks: [PostContentBlock]
 }
 
 struct ParsedNodeSeekPost: Equatable, Sendable {
+    let opAuthor: ParsedPostAuthor?
+    let opTimestamp: String?
     let bodyBlocks: [PostContentBlock]
     let comments: [ParsedPostComment]
+    let loadedPage: Int
+    let totalPages: Int
+    let wasTruncated: Bool
+
+    var hasNextPage: Bool {
+        loadedPage < totalPages
+    }
 }
 
 enum PostFetchState: Equatable {
@@ -41,9 +68,12 @@ enum PostFetchState: Equatable {
     case failed(String)
 }
 
+// MARK: - NodeSeek HTML Fetcher & Editorial Parser
+
 enum PostHTMLFetcher {
+    private static let baseOrigin = URL(string: "https://www.nodeseek.com")!
     private static let maxResponseBytes = 1_572_864 // 1.5 MB cap
-    private static let maxComments = 30
+    private static let maxCommentsPerPage = 50
 
     private static let session: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -53,8 +83,17 @@ enum PostHTMLFetcher {
         return URLSession(configuration: cfg)
     }()
 
-    static func fetch(postURL: URL) async -> PostFetchState {
-        guard let scheme = postURL.scheme?.lowercased(), scheme == "https" else {
+    static func postPageURL(postId: Int, page: Int = 1) -> URL? {
+        URL(string: "https://www.nodeseek.com/post-\(postId)-\(max(1, page))")
+    }
+
+    static func fetch(
+        postId: Int,
+        page: Int = 1,
+        knownOPName: String? = nil,
+        knownOPUserId: Int? = nil
+    ) async -> PostFetchState {
+        guard let postURL = postPageURL(postId: postId, page: page) else {
             return .failed("帖子链接无效")
         }
 
@@ -75,7 +114,6 @@ enum PostHTMLFetcher {
                 return .failed("无法读取原帖响应")
             }
 
-            // Early check on Cloudflare header or 403/503 status before buffering body
             let cfMitigated = http.value(forHTTPHeaderField: "cf-mitigated")?.lowercased() ?? ""
             if cfMitigated.contains("challenge") || http.statusCode == 403 || http.statusCode == 503 {
                 return .verificationRequired("NodeSeek 原帖受 Cloudflare 校验或需登录查看完整楼层与回复")
@@ -85,15 +123,16 @@ enum PostHTMLFetcher {
                 return .failed("原帖返回状态 HTTP \(http.statusCode)")
             }
 
-            // Bounded streaming read (capped at 1.5 MB) with cancellation checks
             var buffer = Data()
+            var hitByteCap = false
             buffer.reserveCapacity(min(65536, max(0, Int(http.expectedContentLength))))
             for try await byte in asyncBytes {
                 if Task.isCancelled { return .idle }
-                buffer.append(byte)
                 if buffer.count >= maxResponseBytes {
+                    hitByteCap = true
                     break
                 }
+                buffer.append(byte)
             }
 
             if Task.isCancelled { return .idle }
@@ -106,7 +145,17 @@ enum PostHTMLFetcher {
                 return .verificationRequired("NodeSeek 原帖受 Cloudflare 校验或需登录查看完整楼层与回复")
             }
 
-            if let parsed = parseNodeSeekHTML(html), !parsed.bodyBlocks.isEmpty {
+            if let parsed = parseNodeSeekHTML(
+                html,
+                postId: postId,
+                page: page,
+                wasTruncated: hitByteCap,
+                knownOPName: knownOPName,
+                knownOPUserId: knownOPUserId
+            ) {
+                if page == 1 && parsed.bodyBlocks.isEmpty && parsed.comments.isEmpty {
+                    return .failed("未能解析原帖正文结构，请切换到「网页原帖」查看完整内容与回复")
+                }
                 return .loaded(parsed)
             }
 
@@ -121,15 +170,33 @@ enum PostHTMLFetcher {
         }
     }
 
-    // MARK: - Structural Cloudflare Gate Detection (avoids false positives on user post text)
+    // MARK: - Safe URL Normalization
+
+    static func resolveSafeHTTPSURL(_ raw: String?, restrictToNodeSeek: Bool = false) -> URL? {
+        guard var s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+            return nil
+        }
+        s = decodeHTMLEntities(s)
+        if s.hasPrefix("//") {
+            s = "https:" + s
+        }
+        guard let url = URL(string: s, relativeTo: baseOrigin)?.absoluteURL,
+              PublicNetworkGuard.isAllowedURL(url, restrictToNodeSeek: restrictToNodeSeek)
+        else {
+            return nil
+        }
+        return url
+    }
+
+    // MARK: - Structural Cloudflare Gate Detection
 
     private static func isStructuralCloudflareChallenge(_ html: String) -> Bool {
-        // Only treat as a Cloudflare gate when there is no post article markup and the <head> / challenge shell matches
         let lower = html.lowercased()
         if lower.contains("post-content") {
             return false
         }
-        let headEnd = lower.range(of: "</head>")?.upperBound ?? lower.index(lower.startIndex, offsetBy: min(4096, lower.count))
+        let headEnd = lower.range(of: "</head>")?.upperBound
+            ?? lower.index(lower.startIndex, offsetBy: min(4096, lower.count))
         let headSlice = String(lower[..<headEnd])
         let bodyPrefix = String(lower.prefix(4096))
         return headSlice.contains("<title>just a moment")
@@ -140,72 +207,258 @@ enum PostHTMLFetcher {
             || headSlice.contains("/cdn-cgi/challenge-platform/")
     }
 
-    // MARK: - Nesting-Aware Safe HTML Extraction for NodeSeek Posts
+    // MARK: - Page & Article Extraction
 
     private struct ExtractedArticle {
         let range: Range<String.Index>
         let innerHTML: String
     }
 
-    private static func parseNodeSeekHTML(_ html: String) -> ParsedNodeSeekPost? {
-        // Extract up to OP + maxComments <article class="...post-content..."> blocks using tag-depth tracking
-        let articles = extractPostContentArticles(from: html, limit: 1 + maxComments)
-        guard let first = articles.first else {
-            return nil
-        }
-
-        if Task.isCancelled { return nil }
-        let bodyBlocks = parseFragmentToBlocks(first.innerHTML)
-        guard !bodyBlocks.isEmpty else { return nil }
-
-        var comments: [ParsedPostComment] = []
-        comments.reserveCapacity(min(maxComments, max(0, articles.count - 1)))
-
-        for (idx, article) in articles.dropFirst().enumerated() {
-            if Task.isCancelled { return nil }
-            let blocks = parseFragmentToBlocks(article.innerHTML)
-            guard !blocks.isEmpty else { continue }
-
-            // Inspect up to 1200 chars immediately preceding this reply's <article> for author & time metadata
-            let lowerBound = html.index(
-                article.range.lowerBound,
-                offsetBy: -1200,
-                limitedBy: html.startIndex
-            ) ?? html.startIndex
-            let headerSlice = String(html[lowerBound ..< article.range.lowerBound])
-
-            let author = lastMatch(
-                pattern: #"class="[^"]*author-name[^"]*"[^>]*>([^<]+)<"#,
-                in: headerSlice
-            ).map { decodeHTMLEntities($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-
-            let timestamp = lastMatch(
-                pattern: #"<time\b[^>]*title="([^"]+)"[^>]*>"#,
-                in: headerSlice
-            ) ?? lastMatch(
-                pattern: #"<time\b[^>]*>([^<]+)</time>"#,
-                in: headerSlice
-            )
-
-            let resolvedAuthor = (author?.isEmpty == false) ? author! : "回复 #\(idx + 1)"
-            let resolvedTime = timestamp.map { decodeHTMLEntities($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-
-            comments.append(
-                ParsedPostComment(
-                    id: idx + 1,
-                    floor: idx + 1,
-                    author: resolvedAuthor,
-                    timestamp: resolvedTime,
-                    blocks: blocks
-                )
-            )
-        }
-
-        return ParsedNodeSeekPost(bodyBlocks: bodyBlocks, comments: comments)
+    private struct ParsedMetaBlock {
+        let commentId: String?
+        let author: ParsedPostAuthor
+        let floor: Int?
+        let timestamp: String?
     }
 
-    /// Nesting-aware extractor for `<article ... class="...post-content...">...</article>`.
-    /// Does not break on nested lists (`<ul><li>`) inside replies and stops immediately once `limit` articles are found.
+    private static func parseNodeSeekHTML(
+        _ html: String,
+        postId: Int,
+        page: Int,
+        wasTruncated: Bool,
+        knownOPName: String?,
+        knownOPUserId: Int?
+    ) -> ParsedNodeSeekPost? {
+        let articles = extractPostContentArticles(from: html, limit: 1 + maxCommentsPerPage)
+        guard !articles.isEmpty else { return nil }
+
+        let totalPages = extractTotalPagesFromPagers(in: html, postId: postId, currentPage: page)
+
+        var opAuthor: ParsedPostAuthor?
+        var opTimestamp: String?
+        var bodyBlocks: [PostContentBlock] = []
+        var comments: [ParsedPostComment] = []
+
+        var resolvedOPName = knownOPName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var resolvedOPUserId = knownOPUserId
+
+        for (index, article) in articles.enumerated() {
+            if Task.isCancelled { return nil }
+
+            let meta = extractMetaBeforeArticle(
+                in: html,
+                articleRange: article.range,
+                isFirstOnPageOne: page == 1 && index == 0,
+                opName: resolvedOPName,
+                opUserId: resolvedOPUserId
+            )
+
+            let isOPArticle = (page == 1 && index == 0) || meta.floor == 0
+            let blocks = parseFragmentToBlocks(article.innerHTML)
+
+            if isOPArticle {
+                let opName = meta.author.name.isEmpty ? (resolvedOPName ?? "楼主") : meta.author.name
+                let confirmedOP = ParsedPostAuthor(
+                    name: opName,
+                    userId: meta.author.userId,
+                    avatarURL: meta.author.avatarURL,
+                    isOP: true,
+                    roleTag: meta.author.roleTag
+                )
+                opAuthor = confirmedOP
+                opTimestamp = meta.timestamp
+                bodyBlocks = blocks
+                if !confirmedOP.name.isEmpty {
+                    resolvedOPName = confirmedOP.name
+                }
+                if let uid = confirmedOP.userId {
+                    resolvedOPUserId = uid
+                }
+            } else {
+                guard !blocks.isEmpty else { continue }
+                let observedFloor = meta.floor
+                let displayAuthorName: String
+                if !meta.author.name.isEmpty {
+                    displayAuthorName = meta.author.name
+                } else if let observedFloor {
+                    displayAuthorName = "楼层 #\(observedFloor)"
+                } else {
+                    displayAuthorName = "楼层用户"
+                }
+
+                // Strict OP attribution: UID takes precedence when both UIDs exist; never match empty/fallback names
+                let authorIsOP: Bool
+                if meta.author.isOP {
+                    authorIsOP = true
+                } else if let cUid = meta.author.userId, let oUid = resolvedOPUserId {
+                    authorIsOP = (cUid == oUid)
+                } else if meta.author.userId == nil,
+                          resolvedOPUserId == nil,
+                          !meta.author.name.isEmpty,
+                          let oName = resolvedOPName, !oName.isEmpty {
+                    authorIsOP = (meta.author.name == oName)
+                } else {
+                    authorIsOP = false
+                }
+
+                let finalAuthor = ParsedPostAuthor(
+                    name: displayAuthorName,
+                    userId: meta.author.userId,
+                    avatarURL: meta.author.avatarURL,
+                    isOP: authorIsOP,
+                    roleTag: meta.author.roleTag
+                )
+                let stableKey: String? = meta.commentId ?? observedFloor.map { "floor-\($0)" }
+                comments.append(
+                    ParsedPostComment(
+                        id: stableKey ?? "p\(page)-idx\(index)",
+                        stableKey: stableKey,
+                        floor: observedFloor,
+                        author: finalAuthor,
+                        timestamp: meta.timestamp,
+                        blocks: blocks
+                    )
+                )
+            }
+        }
+
+        return ParsedNodeSeekPost(
+            opAuthor: opAuthor,
+            opTimestamp: opTimestamp,
+            bodyBlocks: bodyBlocks,
+            comments: comments,
+            loadedPage: page,
+            totalPages: totalPages,
+            wasTruncated: wasTruncated
+        )
+    }
+
+    /// Extracts total page count strictly from `.nsk-pager` navigation blocks (never from links inside user prose).
+    private static func extractTotalPagesFromPagers(in html: String, postId: Int, currentPage: Int) -> Int {
+        var maxPage = max(1, currentPage)
+        let pagerRegex = try? NSRegularExpression(
+            pattern: #"<div\b[^>]*class="[^"]*nsk-pager[^"]*"[^>]*>[\s\S]{0,4000}?</div>\s*</div>"#,
+            options: [.caseInsensitive]
+        )
+        let linkRegex = try? NSRegularExpression(
+            pattern: #"href=["']/post-\#(postId)-([0-9]+)["']"#,
+            options: [.caseInsensitive]
+        )
+        guard let pagerRegex, let linkRegex else { return maxPage }
+
+        let ns = html as NSString
+        let pagers = pagerRegex.matches(in: html, range: NSRange(location: 0, length: ns.length))
+        for pager in pagers.prefix(4) {
+            let chunk = ns.substring(with: pager.range)
+            let cns = chunk as NSString
+            let links = linkRegex.matches(in: chunk, range: NSRange(location: 0, length: cns.length))
+            for m in links where m.numberOfRanges >= 2 {
+                if let p = Int(cns.substring(with: m.range(at: 1))), p > maxPage {
+                    maxPage = p
+                }
+            }
+        }
+        return maxPage
+    }
+
+    private static func extractMetaBeforeArticle(
+        in html: String,
+        articleRange: Range<String.Index>,
+        isFirstOnPageOne: Bool,
+        opName: String?,
+        opUserId: Int?
+    ) -> ParsedMetaBlock {
+        let maxStart = html.index(articleRange.lowerBound, offsetBy: -2000, limitedBy: html.startIndex) ?? html.startIndex
+        let candidateSlice = html[maxStart ..< articleRange.lowerBound]
+
+        // Bound to the nearest `content-item` container when available so comment-id and meta stay paired
+        let containerSlice: String
+        if let itemRange = candidateSlice.range(of: "content-item", options: .backwards) {
+            let backStart = candidateSlice.index(itemRange.lowerBound, offsetBy: -120, limitedBy: candidateSlice.startIndex)
+                ?? candidateSlice.startIndex
+            containerSlice = String(candidateSlice[backStart...])
+        } else {
+            containerSlice = String(candidateSlice)
+        }
+
+        let commentId = lastMatch(pattern: #"data-comment-id=["']([0-9]+)["']"#, in: containerSlice)
+
+        let metaSlice: String
+        if let metaMarker = containerSlice.range(of: "nsk-content-meta-info", options: .backwards) {
+            metaSlice = String(containerSlice[metaMarker.lowerBound...])
+        } else {
+            metaSlice = containerSlice
+        }
+
+        let uidString = lastMatch(pattern: #"href=["']/space/([0-9]+)["']"#, in: metaSlice)
+        let userId = uidString.flatMap(Int.init)
+
+        // Never fall back a commenter's missing name to `opName` (prevents false `楼主` attribution)
+        let rawName = lastMatch(pattern: #"class="[^"]*author-name[^"]*"[^>]*>([^<]+)<"#, in: metaSlice)
+            ?? lastMatch(pattern: #"class="[^"]*avatar-normal[^"]*"[^>]*alt="([^"]+)""#, in: metaSlice)
+            ?? (isFirstOnPageOne ? opName : nil)
+            ?? ""
+        let authorName = decodeHTMLEntities(rawName).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Avatar URL restricted strictly to trusted NodeSeek HTTPS origin
+        let avatarTag = lastMatch(pattern: #"(<img\b[^>]*class="[^"]*avatar[^"]*"[^>]*>)"#, in: metaSlice)
+        let rawAvatarSrc = avatarTag.flatMap { tag in
+            firstMatch(pattern: #"data-src=["']([^"']+)["']"#, in: tag)
+                ?? firstMatch(pattern: #"src=["']([^"']+)["']"#, in: tag)
+        }
+        var avatarURL = resolveSafeHTTPSURL(rawAvatarSrc, restrictToNodeSeek: true)
+        if avatarURL == nil, let userId {
+            avatarURL = URL(string: "https://www.nodeseek.com/avatar/\(userId).png")
+        }
+
+        let floorStr = lastMatch(pattern: #"class="[^"]*floor-link[^"]*"[^>]*>#?([0-9]+)<"#, in: metaSlice)
+        let floor = floorStr.flatMap(Int.init) ?? (isFirstOnPageOne ? 0 : nil)
+
+        let hasIsPosterClass = metaSlice.contains("is-poster")
+        let isOP = hasIsPosterClass
+            || floor == 0
+            || (opUserId != nil && userId != nil && userId == opUserId)
+
+        var roleTag: String?
+        if let rawRole = firstMatch(
+            pattern: #"class="[^"]*role-tag[^"]*"[^>]*>(?:<!---->)?(?:<span[^>]*>)?([^<]{1,20})(?:</span>)?</span>"#,
+            in: metaSlice
+        ) {
+            let cleaned = decodeHTMLEntities(rawRole).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty && cleaned != "楼主" {
+                roleTag = cleaned
+            }
+        }
+
+        let isoDate = lastMatch(pattern: #"<time\b[^>]*datetime=["']([^"']+)["'][^>]*>"#, in: metaSlice)
+        let titleDate = lastMatch(pattern: #"<time\b[^>]*title=["']([^"']+)["'][^>]*>"#, in: metaSlice)
+        let innerDate = lastMatch(pattern: #"<time\b[^>]*>([^<]+)</time>"#, in: metaSlice)
+
+        let formattedTime: String?
+        if let isoDate, NodeSeekerDateParser.parse(isoDate) != nil {
+            formattedTime = NodeSeekerDateParser.nodedailyTimeString(from: isoDate)
+        } else if let titleDate, !titleDate.isEmpty {
+            formattedTime = decodeHTMLEntities(titleDate).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let innerDate, !innerDate.isEmpty {
+            formattedTime = decodeHTMLEntities(innerDate).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            formattedTime = nil
+        }
+
+        return ParsedMetaBlock(
+            commentId: commentId,
+            author: ParsedPostAuthor(
+                name: authorName,
+                userId: userId,
+                avatarURL: avatarURL,
+                isOP: isOP,
+                roleTag: roleTag
+            ),
+            floor: floor,
+            timestamp: formattedTime
+        )
+    }
+
     private static func extractPostContentArticles(from html: String, limit: Int) -> [ExtractedArticle] {
         guard limit > 0 else { return [] }
         let openRegex = try? NSRegularExpression(
@@ -257,7 +510,6 @@ enum PostHTMLFetcher {
             guard let endLoc = contentEnd,
                   let swiftRange = Range(NSRange(location: openMatch.range.location, length: endLoc - openMatch.range.location), in: html)
             else {
-                // Malformed/unclosed <article> reaches EOF; stop scanning linearly to avoid O(N^2) rescanning
                 break
             }
 
@@ -268,65 +520,262 @@ enum PostHTMLFetcher {
         return results
     }
 
+    // MARK: - Rich Block HTML Parser
+
     private static func parseFragmentToBlocks(_ fragment: String) -> [PostContentBlock] {
         var blocks: [PostContentBlock] = []
         var nextId = 0
+        var sawSticker = false
 
-        let working = replacing(pattern: #"<(script|style)\b[^>]*>[\s\S]*?</\1>"#, in: fragment, with: "")
-        let tokenPattern = #"(<pre\b[^>]*>[\s\S]*?</pre>|<img\b[^>]*>)"#
-        guard let regex = try? NSRegularExpression(pattern: tokenPattern, options: [.caseInsensitive]) else {
-            let text = cleanPlainText(working)
-            if !text.isEmpty {
-                blocks.append(.paragraph(id: 0, text: text, links: extractLinks(from: working)))
-            }
+        let cleaned = replacing(pattern: #"<(script|style)\b[^>]*>[\s\S]*?</\1>"#, in: fragment, with: "")
+
+        let blockPattern = #"(<pre\b[^>]*>[\s\S]*?</pre>|<blockquote\b[^>]*>[\s\S]*?</blockquote>|<h([1-4])\b[^>]*>[\s\S]*?</h\2>|<(ul|ol)\b[^>]*>[\s\S]*?</\3>|<img\b[^>]*>)"#
+        guard let regex = try? NSRegularExpression(pattern: blockPattern, options: [.caseInsensitive]) else {
+            appendParagraphs(from: cleaned, into: &blocks, nextId: &nextId)
             return blocks
         }
 
-        let ns = working as NSString
-        let matches = regex.matches(in: working, range: NSRange(location: 0, length: ns.length))
+        let ns = cleaned as NSString
+        let matches = regex.matches(in: cleaned, range: NSRange(location: 0, length: ns.length))
         var cursor = 0
-
-        func flushTextSlice(_ rawHTML: String) {
-            let text = cleanPlainText(rawHTML)
-            guard !text.isEmpty else { return }
-            let links = extractLinks(from: rawHTML)
-            blocks.append(.paragraph(id: nextId, text: text, links: links))
-            nextId += 1
-        }
 
         for m in matches {
             if m.range.location > cursor {
                 let slice = ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
-                flushTextSlice(slice)
+                appendParagraphs(from: slice, into: &blocks, nextId: &nextId)
             }
+
             let token = ns.substring(with: m.range)
-            if token.lowercased().hasPrefix("<pre") {
+            let lowerToken = token.lowercased()
+
+            if lowerToken.hasPrefix("<pre") {
                 let codeRaw = replacing(pattern: #"<[^>]+>"#, in: token, with: "")
                 let code = decodeHTMLEntities(codeRaw).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !code.isEmpty {
                     blocks.append(.code(id: nextId, code: code))
                     nextId += 1
                 }
-            } else if let src = firstMatch(pattern: #"src=["']([^"']+)["']"#, in: token) {
-                let cleanedSrc = decodeHTMLEntities(src).trimmingCharacters(in: .whitespacesAndNewlines)
-                if let url = URL(string: cleanedSrc), url.scheme?.lowercased() == "https" {
-                    blocks.append(.image(id: nextId, url: url))
+            } else if lowerToken.hasPrefix("<blockquote") {
+                let quoteText = cleanPlainText(token)
+                if !quoteText.isEmpty {
+                    blocks.append(.quote(id: nextId, text: quoteText))
+                    nextId += 1
+                }
+            } else if lowerToken.hasPrefix("<h") {
+                let levelChar = lowerToken.dropFirst(2).first.flatMap { Int(String($0)) } ?? 2
+                let headingText = cleanPlainText(token)
+                if !headingText.isEmpty {
+                    blocks.append(.heading(id: nextId, level: levelChar, text: headingText))
+                    nextId += 1
+                }
+            } else if lowerToken.hasPrefix("<ul") || lowerToken.hasPrefix("<ol") {
+                let ordered = lowerToken.hasPrefix("<ol")
+                let items = extractListItems(from: token)
+                if !items.isEmpty {
+                    blocks.append(.list(id: nextId, items: items, ordered: ordered))
+                    nextId += 1
+                }
+            } else if lowerToken.hasPrefix("<img") {
+                if isStickerOrAvatarImageTag(token) {
+                    sawSticker = true
+                } else if let imageURL = extractContentImageURL(from: token) {
+                    blocks.append(.image(id: nextId, url: imageURL))
                     nextId += 1
                 }
             }
+
             cursor = m.range.location + m.range.length
         }
 
         if cursor < ns.length {
             let tail = ns.substring(from: cursor)
-            flushTextSlice(tail)
+            appendParagraphs(from: tail, into: &blocks, nextId: &nextId)
+        }
+
+        // Preserve sticker-only replies instead of dropping the entire floor
+        if blocks.isEmpty && sawSticker {
+            blocks.append(.paragraph(id: nextId, attributed: AttributedString("[表情]"), plainText: "[表情]", links: []))
         }
 
         return blocks
     }
 
+    /// Matches strictly known NodeSeek sticker class token or static sticker/avatar asset paths.
+    private static func isStickerOrAvatarImageTag(_ imgTag: String) -> Bool {
+        if let classAttr = firstMatch(pattern: #"class=["']([^"']+)["']"#, in: imgTag) {
+            let tokens = classAttr.lowercased().split(whereSeparator: \.isWhitespace)
+            if tokens.contains("sticker") || tokens.contains("avatar-normal") || tokens.contains("avatar") {
+                return true
+            }
+        }
+        let rawSrc = (firstMatch(pattern: #"data-src=["']([^"']+)["']"#, in: imgTag)
+            ?? firstMatch(pattern: #"src=["']([^"']+)["']"#, in: imgTag)
+            ?? "").lowercased()
+        if rawSrc.contains("/static/image/sticker/") || rawSrc.hasPrefix("/avatar/") || rawSrc.contains("://www.nodeseek.com/avatar/") {
+            return true
+        }
+        return false
+    }
+
+    private static func extractContentImageURL(from imgTag: String) -> URL? {
+        let rawSrc = firstMatch(pattern: #"data-src=["']([^"']+)["']"#, in: imgTag)
+            ?? firstMatch(pattern: #"src=["']([^"']+)["']"#, in: imgTag)
+        return resolveSafeHTTPSURL(rawSrc, restrictToNodeSeek: false)
+    }
+
+    private static func extractListItems(from listHTML: String) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: #"<li\b[^>]*>([\s\S]*?)</li>"#, options: [.caseInsensitive]) else {
+            return []
+        }
+        let ns = listHTML as NSString
+        return regex.matches(in: listHTML, range: NSRange(location: 0, length: ns.length))
+            .prefix(40)
+            .compactMap { m -> String? in
+                guard m.numberOfRanges >= 2 else { return nil }
+                let text = cleanPlainText(ns.substring(with: m.range(at: 1)))
+                return text.isEmpty ? nil : text
+            }
+    }
+
+    private static func appendParagraphs(
+        from rawHTML: String,
+        into blocks: inout [PostContentBlock],
+        nextId: inout Int
+    ) {
+        let normalized = replacing(pattern: #"</p>\s*<p\b[^>]*>"#, in: rawHTML, with: "\n\n")
+        let plain = cleanPlainText(normalized)
+        guard !plain.isEmpty else { return }
+
+        let links = extractLinks(from: rawHTML)
+        let attributed = buildDirectAttributedString(from: normalized)
+        blocks.append(.paragraph(id: nextId, attributed: attributed, plainText: plain, links: links))
+        nextId += 1
+    }
+
+    /// Directly constructs `AttributedString` runs from inline HTML tags (never re-parsing prose through Markdown),
+    /// ensuring `.link` is assigned ONLY to validated `<a href="...">` anchors.
+    private static func buildDirectAttributedString(from html: String) -> AttributedString {
+        guard let tagRegex = try? NSRegularExpression(pattern: #"<[^>]+>"#) else {
+            return AttributedString(cleanPlainText(html))
+        }
+
+        let ns = html as NSString
+        let matches = tagRegex.matches(in: html, range: NSRange(location: 0, length: ns.length))
+
+        var result = AttributedString()
+        var boldDepth = 0
+        var italicDepth = 0
+        var codeDepth = 0
+        var strikeDepth = 0
+        var linkStack: [URL?] = []
+        var cursor = 0
+        var consecutiveNewlines = 2 // trims leading newlines
+
+        func appendTextRun(_ rawSlice: String) {
+            let decoded = decodeHTMLEntities(rawSlice)
+            guard !decoded.isEmpty else { return }
+
+            // Normalize internal whitespace while keeping single spaces around inline tags
+            var normalized = ""
+            normalized.reserveCapacity(decoded.count)
+            var lastWasSpace = false
+            for ch in decoded {
+                if ch == "\n" || ch == "\r" {
+                    continue
+                }
+                if ch == " " || ch == "\t" {
+                    if !lastWasSpace {
+                        normalized.append(" ")
+                        lastWasSpace = true
+                    }
+                } else {
+                    normalized.append(ch)
+                    lastWasSpace = false
+                }
+            }
+            if consecutiveNewlines > 0 {
+                normalized = String(normalized.drop(while: { $0 == " " }))
+            }
+            guard !normalized.isEmpty else { return }
+            consecutiveNewlines = 0
+
+            var run = AttributedString(normalized)
+            var intents: InlinePresentationIntent = []
+            if boldDepth > 0 { intents.insert(.stronglyEmphasized) }
+            if italicDepth > 0 { intents.insert(.emphasized) }
+            if codeDepth > 0 { intents.insert(.code) }
+            if strikeDepth > 0 { intents.insert(.strikethrough) }
+            if !intents.isEmpty {
+                run.inlinePresentationIntent = intents
+            }
+            if let activeLink = linkStack.last.flatMap({ $0 }) {
+                run.link = activeLink
+            }
+            result.append(run)
+        }
+
+        func appendNewlines(_ count: Int) {
+            let needed = max(0, count - consecutiveNewlines)
+            guard needed > 0, !result.characters.isEmpty else { return }
+            result.append(AttributedString(String(repeating: "\n", count: needed)))
+            consecutiveNewlines += needed
+        }
+
+        for m in matches {
+            if m.range.location > cursor {
+                let textSlice = ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+                appendTextRun(textSlice)
+            }
+
+            let tag = ns.substring(with: m.range)
+            let lower = tag.lowercased()
+
+            if lower.hasPrefix("<br") {
+                appendNewlines(1)
+            } else if lower.hasPrefix("</p") || lower.hasPrefix("</div") {
+                appendNewlines(2)
+            } else if lower.hasPrefix("<strong") || lower == "<b>" || lower.hasPrefix("<b ") {
+                boldDepth += 1
+            } else if lower.hasPrefix("</strong") || lower.hasPrefix("</b") {
+                boldDepth = max(0, boldDepth - 1)
+            } else if lower.hasPrefix("<em") || lower == "<i>" || lower.hasPrefix("<i ") {
+                italicDepth += 1
+            } else if lower.hasPrefix("</em") || lower.hasPrefix("</i") {
+                italicDepth = max(0, italicDepth - 1)
+            } else if lower.hasPrefix("<code") {
+                codeDepth += 1
+            } else if lower.hasPrefix("</code") {
+                codeDepth = max(0, codeDepth - 1)
+            } else if lower.hasPrefix("<del") || lower == "<s>" || lower.hasPrefix("<s ") {
+                strikeDepth += 1
+            } else if lower.hasPrefix("</del") || lower.hasPrefix("</s") {
+                strikeDepth = max(0, strikeDepth - 1)
+            } else if lower.hasPrefix("<a ") || lower == "<a>" {
+                let rawHref = firstMatch(pattern: #"href=["']([^"']+)["']"#, in: tag)
+                let safeURL = resolveSafeHTTPSURL(rawHref, restrictToNodeSeek: false)
+                linkStack.append(safeURL)
+            } else if lower.hasPrefix("</a") {
+                if !linkStack.isEmpty { linkStack.removeLast() }
+            }
+
+            cursor = m.range.location + m.range.length
+        }
+
+        if cursor < ns.length {
+            appendTextRun(ns.substring(from: cursor))
+        }
+
+        // Trim trailing whitespace/newlines cleanly
+        while let lastChar = result.characters.last, lastChar == "\n" || lastChar == " " {
+            let idx = result.characters.index(before: result.endIndex)
+            result.removeSubrange(idx ..< result.endIndex)
+        }
+
+        return result
+    }
+
     private static func extractLinks(from html: String) -> [PostInlineLink] {
-        let pattern = #"<a\b[^>]*href=["'](https://[^"']+)["'][^>]*>([\s\S]*?)</a>"#
+        let pattern = #"<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)</a>"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
             return []
         }
@@ -334,12 +783,14 @@ enum PostHTMLFetcher {
         let results = regex.matches(in: html, range: NSRange(location: 0, length: ns.length))
         var seen = Set<String>()
         var links: [PostInlineLink] = []
-        for (idx, m) in results.prefix(20).enumerated() where m.numberOfRanges >= 3 {
-            let rawURL = decodeHTMLEntities(ns.substring(with: m.range(at: 1))).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard seen.insert(rawURL).inserted, let url = URL(string: rawURL) else { continue }
+        for (idx, m) in results.prefix(15).enumerated() where m.numberOfRanges >= 3 {
+            let rawHref = ns.substring(with: m.range(at: 1))
+            guard let url = resolveSafeHTTPSURL(rawHref, restrictToNodeSeek: false),
+                  seen.insert(url.absoluteString).inserted
+            else { continue }
             let rawLabel = replacing(pattern: #"<[^>]+>"#, in: ns.substring(with: m.range(at: 2)), with: "")
             let label = decodeHTMLEntities(rawLabel).trimmingCharacters(in: .whitespacesAndNewlines)
-            links.append(PostInlineLink(id: idx, label: label.isEmpty ? rawURL : label, url: url))
+            links.append(PostInlineLink(id: idx, label: label.isEmpty ? url.absoluteString : label, url: url))
         }
         return links
     }
@@ -371,7 +822,6 @@ enum PostHTMLFetcher {
         return compacted.joined(separator: "\n")
     }
 
-    /// Single-pass O(n) HTML entity decoder (named + numeric entities).
     private static func decodeHTMLEntities(_ input: String) -> String {
         guard input.contains("&") else { return input }
         let named = input

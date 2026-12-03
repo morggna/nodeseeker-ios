@@ -12,13 +12,15 @@ struct PostDetailView: View {
     @State private var readerMode: ReaderMode = .native
     @State private var hasMountedWebView = false
     @State private var fetchState: PostFetchState = .idle
+    @State private var isLoadingMoreComments = false
     @State private var loadGeneration: UInt64 = 0
     @State private var safariSheet: SafariSheetItem?
+    @State private var lightboxItem: LightboxImageItem?
     @StateObject private var webController = EmbeddedWebController()
 
     enum ReaderMode: String, CaseIterable, Identifiable {
-        case native = "原生阅读"
-        case web = "网页原帖"
+        case native = "原生"
+        case web = "网页"
         var id: String { rawValue }
     }
 
@@ -28,30 +30,36 @@ struct PostDetailView: View {
         ZStack {
             StarfieldBackground()
 
-            VStack(spacing: 0) {
-                modePickerBar(palette: palette)
+            ZStack {
+                nativeReaderContent(palette: palette)
+                    .opacity(readerMode == .native ? 1 : 0)
+                    .allowsHitTesting(readerMode == .native)
 
-                ZStack {
-                    nativeReaderContent(palette: palette)
-                        .opacity(readerMode == .native ? 1 : 0)
-                        .allowsHitTesting(readerMode == .native)
-
-                    if hasMountedWebView {
-                        embeddedWebContent(palette: palette)
-                            .opacity(readerMode == .web ? 1 : 0)
-                            .allowsHitTesting(readerMode == .web)
-                    }
+                if hasMountedWebView {
+                    embeddedWebContent(palette: palette)
+                        .opacity(readerMode == .web ? 1 : 0)
+                        .allowsHitTesting(readerMode == .web)
                 }
             }
         }
-        .navigationTitle("帖子详情")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(palette.barBackground, for: .navigationBar)
         .onChange(of: readerMode) { _, newMode in
             if newMode == .web && !hasMountedWebView {
                 hasMountedWebView = true
             }
         }
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                Picker("阅读模式", selection: $readerMode) {
+                    ForEach(ReaderMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 128)
+            }
+
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
                     store.toggleBookmark(post)
@@ -62,7 +70,14 @@ struct PostDetailView: View {
                 .accessibilityLabel(store.isBookmarked(post) ? "取消收藏" : "收藏帖子")
 
                 Menu {
+                    Button {
+                        Task { await loadNativePost(force: true) }
+                    } label: {
+                        Label("刷新原帖内容", systemImage: "arrow.clockwise")
+                    }
+
                     if let url = post.webURL {
+                        Divider()
                         Button {
                             safariSheet = SafariSheetItem(url: url)
                         } label: {
@@ -95,211 +110,494 @@ struct PostDetailView: View {
             SafariView(url: item.url)
                 .ignoresSafeArea()
         }
-    }
-
-    // MARK: - Top Mode Switcher
-
-    private func modePickerBar(palette: AppPalette) -> some View {
-        HStack(spacing: 10) {
-            Picker("阅读模式", selection: $readerMode) {
-                ForEach(ReaderMode.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(palette.barBackground)
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(palette.divider)
-                .frame(height: 0.6)
+        .fullScreenCover(item: $lightboxItem) { item in
+            ImageLightboxView(item: item)
         }
     }
 
-    // MARK: - Native Reader
+    // MARK: - Editorial Native Reader (Single Cohesive Reading Flow)
+
+    private var parsedPost: ParsedNodeSeekPost? {
+        if case let .loaded(parsed) = fetchState { return parsed }
+        return nil
+    }
 
     private func nativeReaderContent(palette: AppPalette) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                // Hero Metadata Card
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 8) {
-                        Text(post.categoryMeta.label)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(palette.categoryPillText)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(palette.categoryPillBackground, in: Capsule())
-                            .overlay(
-                                Capsule().strokeBorder(palette.categoryPillBorder, lineWidth: 0.8)
-                            )
+        let readingBg = palette.isDark
+            ? Color(hex: 0x0B0F17).opacity(0.88)
+            : Color(hex: 0xFFFFFF)
 
-                        if post.isMatched {
-                            HStack(spacing: 4) {
-                                Image(systemName: "sparkles")
-                                    .font(.caption2.weight(.bold))
-                                Text(post.matchedKeywords.isEmpty ? "命中订阅" : post.matchedKeywords.joined(separator: " · "))
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .foregroundStyle(palette.matchedHighlightText)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(palette.matchedHighlightBg, in: Capsule())
-                        }
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                // 1. Editorial Article Header + OP Author Row
+                articleHeader(palette: palette)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 16)
+                    .padding(.bottom, 16)
 
-                        Spacer()
+                Rectangle()
+                    .fill(palette.divider)
+                    .frame(height: 0.6)
+                    .padding(.horizontal, 18)
 
-                        Text("#\(post.postId)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(palette.textMuted)
-                    }
+                // 2. Article Body (Zero Summary Duplication!)
+                articleBodySection(palette: palette)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 18)
 
-                    Text(post.title)
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(palette.textPrimary)
-                        .textSelection(.enabled)
+                // 3. Comments Section (when loaded)
+                if let parsed = parsedPost {
+                    Rectangle()
+                        .fill(palette.isDark ? Color.white.opacity(0.06) : Color(hex: 0xF1F5F9))
+                        .frame(height: 8)
 
-                    HStack(spacing: 12) {
-                        Label(post.creator, systemImage: "person.circle.fill")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(palette.textSecondary)
-
-                        Spacer()
-
-                        Text(NodeSeekerDateParser.fullString(from: post.pubDate.isEmpty ? post.createdAt : post.pubDate))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(palette.textMuted)
-                    }
+                    commentsSection(parsed: parsed, palette: palette)
                 }
-                .padding(16)
-                .background(palette.cardSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(palette.cardBorder, lineWidth: 1)
-                )
-
-                // Stored RSS Summary Card (instant 0ms load)
-                if !post.cleanMemo.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("RSS 摘要", systemImage: "text.alignleft")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(palette.textMuted)
-
-                        Text(post.memo.trimmingCharacters(in: .whitespacesAndNewlines))
-                            .font(.body)
-                            .foregroundStyle(palette.textPrimary)
-                            .lineSpacing(5)
-                            .textSelection(.enabled)
-                    }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(palette.cardSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(palette.cardBorder, lineWidth: 1)
-                    )
-                }
-
-                // Live Full Post & Comments Section
-                fullPostSection(palette: palette)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(readingBg)
         }
         .refreshable {
             await loadNativePost(force: true)
         }
     }
 
+    private func articleHeader(palette: AppPalette) -> some View {
+        let opAuthor = parsedPost?.opAuthor
+        let authorName = (opAuthor?.name.isEmpty == false) ? opAuthor!.name : post.creator
+        let publishTime = parsedPost?.opTimestamp
+            ?? NodeSeekerDateParser.fullString(from: post.pubDate.isEmpty ? post.createdAt : post.pubDate)
+
+        return VStack(alignment: .leading, spacing: 14) {
+            // Category & Matched Keyword Pills
+            HStack(spacing: 8) {
+                Text(post.categoryMeta.label)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.categoryPillText)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(palette.categoryPillBackground, in: Capsule())
+                    .overlay(Capsule().strokeBorder(palette.categoryPillBorder, lineWidth: 0.8))
+
+                if post.isMatched {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                            .font(.caption2.weight(.bold))
+                        Text(post.matchedKeywords.isEmpty ? "命中订阅" : post.matchedKeywords.joined(separator: " · "))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(palette.matchedHighlightText)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(palette.matchedHighlightBg, in: Capsule())
+                }
+
+                Spacer()
+
+                Text("#\(post.postId)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(palette.textMuted)
+            }
+
+            // Editorial Title
+            Text(post.title)
+                .font(.title3.weight(.bold))
+                .foregroundStyle(palette.textPrimary)
+                .lineSpacing(4)
+                .textSelection(.enabled)
+
+            // OP Author Row with 38pt Real Avatar
+            HStack(spacing: 12) {
+                AvatarView(
+                    name: authorName,
+                    url: opAuthor?.avatarURL,
+                    size: 38
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(authorName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(palette.textPrimary)
+                            .lineLimit(1)
+
+                        opBadge(palette: palette)
+
+                        if let role = opAuthor?.roleTag, !role.isEmpty {
+                            roleBadge(role, palette: palette)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Text(publishTime)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(palette.textMuted)
+
+                        if let parsed = parsedPost, !parsed.comments.isEmpty {
+                            Text("·")
+                                .foregroundStyle(palette.textMuted)
+                            Text(parsed.hasNextPage ? "\(parsed.comments.count)+ 条回复" : "\(parsed.comments.count) 条回复")
+                                .font(.caption)
+                                .foregroundStyle(palette.textMuted)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 4)
+            }
+        }
+    }
+
     @ViewBuilder
-    private func fullPostSection(palette: AppPalette) -> some View {
+    private func articleBodySection(palette: AppPalette) -> some View {
         switch fetchState {
         case .idle, .loading:
-            HStack(spacing: 10) {
-                ProgressView()
-                Text("正在获取 NodeSeek 原帖正文与评论…")
-                    .font(.subheadline)
-                    .foregroundStyle(palette.textSecondary)
-                Spacer()
+            // Show RSS memo strictly as a temporary instant preview while full post is loading
+            VStack(alignment: .leading, spacing: 14) {
+                if !post.cleanMemo.isEmpty {
+                    Text(post.memo.trimmingCharacters(in: .whitespacesAndNewlines))
+                        .font(.body)
+                        .foregroundStyle(palette.textPrimary.opacity(0.88))
+                        .lineSpacing(6)
+                        .textSelection(.enabled)
+                }
+
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .scaleEffect(0.85)
+                    Text("正在加载完整正文与楼层回复…")
+                        .font(.caption)
+                        .foregroundStyle(palette.textMuted)
+                }
+                .padding(.top, 4)
             }
-            .padding(16)
-            .background(palette.cardSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(palette.cardBorder, lineWidth: 1)
-            )
 
         case let .loaded(parsed):
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Label("原帖正文", systemImage: "doc.richtext")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(palette.textMuted)
-                    Spacer()
-                    Button("网页原帖 / 回复") {
-                        switchToEmbeddedWeb()
-                    }
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(palette.activeBlue)
-                }
-
+            // Full post loaded: show ONLY full body (no duplicate RSS summary!)
+            if !parsed.bodyBlocks.isEmpty {
                 contentBlocksView(parsed.bodyBlocks, palette: palette)
-            }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(palette.cardSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(palette.cardBorder, lineWidth: 1)
-            )
-
-            if !parsed.comments.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("楼层回复（已加载 \(parsed.comments.count) 条）")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(palette.textPrimary)
-                        .padding(.horizontal, 4)
-
-                    ForEach(parsed.comments) { comment in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text(comment.author)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(palette.textPrimary)
-                                Text("#\(comment.floor)")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(palette.categoryPillText)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(palette.categoryPillBackground, in: Capsule())
-                                Spacer()
-                                if let ts = comment.timestamp, !ts.isEmpty {
-                                    Text(ts)
-                                        .font(.caption2)
-                                        .foregroundStyle(palette.textMuted)
-                                }
-                            }
-                            contentBlocksView(comment.blocks, palette: palette)
-                        }
-                        .padding(14)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(palette.cardSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(palette.cardBorder, lineWidth: 0.9)
-                        )
-                    }
-                }
+            } else if !post.cleanMemo.isEmpty {
+                Text(post.memo.trimmingCharacters(in: .whitespacesAndNewlines))
+                    .font(.body)
+                    .foregroundStyle(palette.textPrimary)
+                    .lineSpacing(6)
+                    .textSelection(.enabled)
+            } else {
+                Text("（正文为空）")
+                    .font(.subheadline)
+                    .foregroundStyle(palette.textMuted)
             }
 
         case let .verificationRequired(reason):
-            verificationBanner(message: reason, isError: false, palette: palette)
+            VStack(alignment: .leading, spacing: 16) {
+                if !post.cleanMemo.isEmpty {
+                    Text(post.memo.trimmingCharacters(in: .whitespacesAndNewlines))
+                        .font(.body)
+                        .foregroundStyle(palette.textPrimary)
+                        .lineSpacing(6)
+                        .textSelection(.enabled)
+                }
+                verificationBanner(message: reason, isError: false, palette: palette)
+            }
 
         case let .failed(reason):
-            verificationBanner(message: reason, isError: true, palette: palette)
+            VStack(alignment: .leading, spacing: 16) {
+                if !post.cleanMemo.isEmpty {
+                    Text(post.memo.trimmingCharacters(in: .whitespacesAndNewlines))
+                        .font(.body)
+                        .foregroundStyle(palette.textPrimary)
+                        .lineSpacing(6)
+                        .textSelection(.enabled)
+                }
+                verificationBanner(message: reason, isError: true, palette: palette)
+            }
         }
+    }
+
+    // MARK: - Editorial Comments Section
+
+    private func commentsSection(parsed: ParsedNodeSeekPost, palette: AppPalette) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("评论 · \(parsed.comments.count)\(parsed.hasNextPage ? "+" : "")")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.textPrimary)
+                Spacer()
+                Button {
+                    switchToEmbeddedWeb()
+                } label: {
+                    Label("去网页回复", systemImage: "bubble.left.and.text.bubble.right")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.activeBlue)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
+
+            Rectangle()
+                .fill(palette.divider)
+                .frame(height: 0.6)
+
+            if parsed.comments.isEmpty {
+                Text("暂无回复")
+                    .font(.subheadline)
+                    .foregroundStyle(palette.textMuted)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 28)
+            } else {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(parsed.comments.enumerated()), id: \.element.id) { idx, comment in
+                        commentRow(comment, palette: palette)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 14)
+
+                        if idx < parsed.comments.count - 1 {
+                            Rectangle()
+                                .fill(palette.divider)
+                                .frame(height: 0.5)
+                                .padding(.leading, 62)
+                                .padding(.trailing, 18)
+                        }
+                    }
+                }
+            }
+
+            if parsed.wasTruncated {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle")
+                        .foregroundStyle(palette.activeBlue)
+                    Text("当前页内容较长，原生视图已截断展示，可切换至「网页」查看完整楼层。")
+                        .font(.caption)
+                        .foregroundStyle(palette.textSecondary)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+            }
+
+            if parsed.hasNextPage {
+                Button {
+                    Task { await loadNextCommentsPage() }
+                } label: {
+                    HStack(spacing: 8) {
+                        Spacer()
+                        if isLoadingMoreComments {
+                            ProgressView()
+                                .scaleEffect(0.85)
+                            Text("正在加载第 \(parsed.loadedPage + 1) 页评论…")
+                                .font(.subheadline.weight(.medium))
+                        } else {
+                            Text("加载第 \(parsed.loadedPage + 1) 页评论（共 \(parsed.totalPages) 页）")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        Spacer()
+                    }
+                    .foregroundStyle(palette.activeBlue)
+                    .padding(.vertical, 12)
+                    .background(palette.controlSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(palette.controlBorder, lineWidth: 0.8)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(isLoadingMoreComments)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 16)
+            } else if !parsed.comments.isEmpty {
+                Text("已显示全部楼层")
+                    .font(.caption)
+                    .foregroundStyle(palette.textMuted)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 18)
+            }
+        }
+    }
+
+    private func commentRow(_ comment: ParsedPostComment, palette: AppPalette) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            AvatarView(
+                name: comment.author.name,
+                url: comment.author.avatarURL,
+                size: 32
+            )
+            .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    Text(comment.author.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.textPrimary)
+                        .lineLimit(1)
+
+                    if comment.author.isOP {
+                        opBadge(palette: palette)
+                    }
+
+                    if let role = comment.author.roleTag, !role.isEmpty {
+                        roleBadge(role, palette: palette)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if let floor = comment.floor {
+                        Text("#\(floor)")
+                            .font(.caption2.monospacedDigit().weight(.medium))
+                            .foregroundStyle(palette.textMuted)
+                    }
+                }
+
+                contentBlocksView(comment.blocks, palette: palette, isCompact: true)
+
+                if let ts = comment.timestamp, !ts.isEmpty {
+                    Text(ts)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(palette.textMuted)
+                        .padding(.top, 1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    // MARK: - Rich Block Renderer
+
+    @ViewBuilder
+    private func contentBlocksView(
+        _ blocks: [PostContentBlock],
+        palette: AppPalette,
+        isCompact: Bool = false
+    ) -> some View {
+        VStack(alignment: .leading, spacing: isCompact ? 8 : 12) {
+            ForEach(blocks) { block in
+                switch block {
+                case let .heading(_, level, text):
+                    Text(text)
+                        .font(level <= 2 ? .headline.weight(.bold) : .subheadline.weight(.bold))
+                        .foregroundStyle(palette.textPrimary)
+                        .padding(.top, isCompact ? 2 : 6)
+                        .textSelection(.enabled)
+
+                case let .paragraph(_, attributed, _, _):
+                    Text(attributed)
+                        .font(isCompact ? .subheadline : .body)
+                        .foregroundStyle(palette.textPrimary)
+                        .tint(palette.activeBlue)
+                        .lineSpacing(isCompact ? 4.5 : 6)
+                        .textSelection(.enabled)
+                        .environment(\.openURL, OpenURLAction { url in
+                            if let safe = PostHTMLFetcher.resolveSafeHTTPSURL(url.absoluteString) {
+                                safariSheet = SafariSheetItem(url: safe)
+                                return .handled
+                            }
+                            return .discarded
+                        })
+
+                case let .quote(_, text):
+                    HStack(alignment: .top, spacing: 10) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(palette.activeBlue.opacity(0.85))
+                            .frame(width: 3)
+
+                        Text(text)
+                            .font(isCompact ? .footnote : .subheadline)
+                            .foregroundStyle(palette.textSecondary)
+                            .lineSpacing(4)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 12)
+                    .background(
+                        palette.isDark
+                            ? palette.controlSurface.opacity(0.65)
+                            : Color(hex: 0xF8FAFC),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+
+                case let .list(_, items, ordered):
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(ordered ? "\(idx + 1)." : "•")
+                                    .font(isCompact ? .subheadline.weight(.semibold) : .body.weight(.semibold))
+                                    .foregroundStyle(palette.activeBlue)
+                                    .frame(minWidth: ordered ? 20 : 10, alignment: .leading)
+                                Text(item)
+                                    .font(isCompact ? .subheadline : .body)
+                                    .foregroundStyle(palette.textPrimary)
+                                    .lineSpacing(4)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+
+                case let .code(_, code):
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack {
+                            Text("代码")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(palette.textMuted)
+                            Spacer()
+                            Button {
+                                UIPasteboard.general.string = code
+                                store.showToast("已复制代码块")
+                            } label: {
+                                Label("复制", systemImage: "doc.on.doc")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(palette.activeBlue)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(palette.isDark ? Color.white.opacity(0.04) : Color(hex: 0xF1F5F9))
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            Text(code)
+                                .font(.system(.footnote, design: .monospaced))
+                                .foregroundStyle(palette.textPrimary)
+                                .textSelection(.enabled)
+                                .padding(12)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.controlSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(palette.controlBorder, lineWidth: 0.8)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                case let .image(_, url):
+                    CachedPostImageView(url: url) { image, imageURL in
+                        lightboxItem = LightboxImageItem(previewImage: image, url: imageURL)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Badges & Fallback Banner
+
+    private func opBadge(palette: AppPalette) -> some View {
+        Text("楼主")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(palette.categoryPillText)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(palette.categoryPillBackground, in: Capsule())
+            .overlay(Capsule().strokeBorder(palette.categoryPillBorder, lineWidth: 0.6))
+    }
+
+    private func roleBadge(_ role: String, palette: AppPalette) -> some View {
+        Text(role)
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(palette.matchedHighlightText)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(palette.matchedHighlightBg, in: Capsule())
     }
 
     private func verificationBanner(message: String, isError: Bool, palette: AppPalette) -> some View {
@@ -350,84 +648,12 @@ struct PostDetailView: View {
                 }
             }
         }
-        .padding(16)
-        .background(palette.cardSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(14)
+        .background(palette.cardSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(palette.categoryPillBorder, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(palette.categoryPillBorder, lineWidth: 0.9)
         )
-    }
-
-    @ViewBuilder
-    private func contentBlocksView(_ blocks: [PostContentBlock], palette: AppPalette) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(blocks) { block in
-                switch block {
-                case let .paragraph(_, text, links):
-                    Text(text)
-                        .font(.body)
-                        .foregroundStyle(palette.textPrimary)
-                        .lineSpacing(5)
-                        .textSelection(.enabled)
-
-                    if !links.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(links) { link in
-                                Button {
-                                    safariSheet = SafariSheetItem(url: link.url)
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: "link")
-                                            .font(.caption2)
-                                        Text(link.label)
-                                            .font(.caption)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                    }
-                                    .foregroundStyle(palette.activeBlue)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                case let .code(_, code):
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        Text(code)
-                            .font(.system(.footnote, design: .monospaced))
-                            .foregroundStyle(palette.textPrimary)
-                            .textSelection(.enabled)
-                            .padding(12)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(palette.controlSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(palette.controlBorder, lineWidth: 0.8)
-                    )
-
-                case let .image(_, url):
-                    AsyncImage(url: url) { phase in
-                        switch phase {
-                        case .empty:
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(palette.controlSurface)
-                                .frame(height: 160)
-                                .overlay(ProgressView())
-                        case let .success(image):
-                            image
-                                .resizable()
-                                .scaledToFit()
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        case .failure:
-                            EmptyView()
-                        @unknown default:
-                            EmptyView()
-                        }
-                    }
-                }
-            }
-        }
     }
 
     // MARK: - Embedded WKWebView (Retained Across Mode Switches, Origin-Restricted)
@@ -451,7 +677,6 @@ struct PostDetailView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // Compact native browser bar
                 HStack(spacing: 24) {
                     Button {
                         webController.goBack()
@@ -495,7 +720,7 @@ struct PostDetailView: View {
         }
     }
 
-    // MARK: - Helpers & Loading
+    // MARK: - Data Loading & Multi-Page Comments
 
     private func switchToEmbeddedWeb() {
         hasMountedWebView = true
@@ -510,14 +735,11 @@ struct PostDetailView: View {
     }
 
     private func loadNativePost(force: Bool) async {
-        guard let url = post.webURL else {
-            fetchState = .failed("帖子链接无效")
-            return
-        }
         if !force, case .loaded = fetchState { return }
 
         loadGeneration &+= 1
         let gen = loadGeneration
+        isLoadingMoreComments = false
         fetchState = .loading
 
         defer {
@@ -526,13 +748,63 @@ struct PostDetailView: View {
             }
         }
 
-        let result = await PostHTMLFetcher.fetch(postURL: url)
+        let result = await PostHTMLFetcher.fetch(
+            postId: post.postId,
+            page: 1,
+            knownOPName: post.creator
+        )
         guard gen == loadGeneration else { return }
-
-        if Task.isCancelled || result == .idle {
-            return
-        }
+        if Task.isCancelled || result == .idle { return }
         fetchState = result
+    }
+
+    private func loadNextCommentsPage() async {
+        guard !isLoadingMoreComments,
+              case let .loaded(current) = fetchState,
+              current.hasNextPage
+        else { return }
+
+        let gen = loadGeneration
+        let nextPage = current.loadedPage + 1
+        isLoadingMoreComments = true
+        defer {
+            if gen == loadGeneration {
+                isLoadingMoreComments = false
+            }
+        }
+
+        let result = await PostHTMLFetcher.fetch(
+            postId: post.postId,
+            page: nextPage,
+            knownOPName: current.opAuthor?.name ?? post.creator,
+            knownOPUserId: current.opAuthor?.userId
+        )
+        guard gen == loadGeneration, !Task.isCancelled else { return }
+
+        switch result {
+        case let .loaded(nextParsed):
+            let existingStableKeys = Set(current.comments.compactMap(\.stableKey))
+            let appended = nextParsed.comments.filter { comment in
+                guard let key = comment.stableKey else { return true }
+                return !existingStableKeys.contains(key)
+            }
+            let merged = ParsedNodeSeekPost(
+                opAuthor: current.opAuthor,
+                opTimestamp: current.opTimestamp,
+                bodyBlocks: current.bodyBlocks,
+                comments: current.comments + appended,
+                loadedPage: nextPage,
+                totalPages: max(current.totalPages, nextParsed.totalPages),
+                wasTruncated: current.wasTruncated || nextParsed.wasTruncated
+            )
+            fetchState = .loaded(merged)
+        case let .verificationRequired(msg):
+            store.showToast(msg, isError: true)
+        case let .failed(msg):
+            store.showToast(msg, isError: true)
+        case .idle, .loading:
+            break
+        }
     }
 }
 
@@ -672,19 +944,16 @@ struct NodeSeekEmbeddedWebView: UIViewRepresentable {
                 return
             }
 
-            // Allow legitimate HTTPS / about subframes (e.g. Cloudflare Turnstile widgets)
             if let frame = navigationAction.targetFrame, !frame.isMainFrame {
                 decisionHandler((scheme == "https" || scheme == "about") ? .allow : .cancel)
                 return
             }
 
-            // Restrict top-level embedded navigation strictly to trusted NodeSeek / Cloudflare HTTPS origins
             if NodeSeekEmbeddedWebView.isTrustedTopLevelURL(targetURL) {
                 decisionHandler(.allow)
                 return
             }
 
-            // Open user-clicked external HTTPS links in Safari sheet so the real hostname is clearly shown
             if scheme == "https" && navigationAction.navigationType == .linkActivated {
                 let handler = onOpenExternalLink
                 Task { @MainActor in

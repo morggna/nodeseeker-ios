@@ -708,6 +708,9 @@ final class AppStore: ObservableObject {
     func clearLocalCache() {
         PreferencesStore.clearLocalCache(for: currentAccountScopeKey)
         searchHistory = []
-        showToast("已清理本地缓存与搜索历史")
+        Task {
+            await RemoteImageLoader.shared.clearAll()
+            showToast("已清理图片缓存与搜索历史")
+        }
     }
 }

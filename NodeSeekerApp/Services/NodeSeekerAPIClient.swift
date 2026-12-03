@@ -120,7 +120,7 @@ final class NodeSeekerAPIClient {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("ios-native/1.1.0", forHTTPHeaderField: "X-NodeSeeker-Client")
+        req.setValue("ios-native/1.1.1", forHTTPHeaderField: "X-NodeSeeker-Client")
         if body != nil {
             req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         }
